@@ -86,6 +86,22 @@ class Rules(unittest.TestCase):
         self.assertTrue(v9.closed_bars(d.iloc[:-1],"4h",self.now).empty)
         self.assertTrue(v9.closed_bars(d.drop(d.index[4]),"4h",self.now).empty)
 
+    def test_data_health_rejection_codes_and_same_policy(self):
+        d=daily(self.now)
+        valid,info=v9.closed_bars_diagnosed(d,"1D",self.now)
+        self.assertEqual(len(valid),250)
+        self.assertEqual(info["valid_closed"],250)
+        self.assertEqual(info["reason_code"],"")
+        for bad,code in ((d.iloc[:-1],"STALE_CANDLE"),
+                         (d.drop(d.index[10]),"CANDLE_GAP"),
+                         (d.assign(confirm="0"),"NO_CLOSED"),
+                         (d.assign(qv=0),"INVALID_VOLUME"),
+                         (d.assign(low=-100),"INVALID_OHLC")):
+            diagnosed,info=v9.closed_bars_diagnosed(bad,"1D",self.now)
+            self.assertTrue(diagnosed.empty)
+            self.assertTrue(v9.closed_bars(bad,"1D",self.now).empty)
+            self.assertEqual(info["reason_code"],code)
+
     def test_crypto_only_and_target(self):
         for q in ["BTC-USDT-SWAP","SOL-USDT-SWAP","ETH-USDT-SWAP"]:
             self.assertTrue(v9.is_crypto_swap(q,"1"))
@@ -135,6 +151,45 @@ class Rules(unittest.TestCase):
             self.assertEqual(s["trades"][-1]["Strateji"],v9.LABEL)
             worker.scan_v9(s,c,universe,{},self.now)
             self.assertEqual(len(s["positions"]),0)
+            row=s["v9_data_health"]["pairs"]["BTC-USDT-SWAP"]
+            self.assertEqual(row["scan_status"],"SKIPPED")
+            self.assertEqual(row["last_result"],"OK")
+            self.assertIsNotNone(row["stages"]["1Dutc"]["last_success_at"])
+
+    def test_health_failed_pair_retry_and_success(self):
+        if "requests" not in sys.modules:
+            try:
+                import requests
+            except ImportError:
+                sys.modules["requests"]=types.SimpleNamespace(RequestException=RuntimeError)
+        os.environ.setdefault("SUPABASE_URL","https://example.invalid")
+        os.environ.setdefault("SUPABASE_SECRET_KEY","offline-test")
+        import worker
+        c={"enabled":True,"strategy":v9.LABEL,"scan_count":60,"max_positions":15,"reward_ratio":4}
+        s={"cash":1786.0638467635595,"trades":[{"Strateji":"old"}]*240,"positions":[],"seen":[]}
+        universe=[{"id":"BTC-USDT-SWAP","px":106,"vol":1000,"category":"1"}]
+        original=s["cash"]
+        dates=daily(self.now)
+        with patch.object(worker,"candles",return_value=dates.tail(100)),patch.object(worker,"save"),patch.object(worker,"config_status"):
+            worker.scan_v9(s,c,universe,{},self.now)
+        row=s["v9_data_health"]["pairs"]["BTC-USDT-SWAP"]
+        self.assertEqual(row["last_result"],"ERROR")
+        self.assertEqual(row["last_reason_code"],"INSUFFICIENT_HISTORY")
+        self.assertEqual(row["stages"]["1Dutc"]["valid_closed"],100)
+        self.assertIsNone(row["stages"]["1Dutc"]["last_success_at"])
+        self.assertEqual(s["seen"],[])
+        self.assertEqual(s["cash"],original)
+        self.assertEqual(len(s["trades"]),240)
+        dates=dates.assign(qv=100.)
+        dates.loc[dates.index[-1],"qv"]=50.
+        with patch.object(worker,"candles",return_value=dates),patch.object(worker,"save"),patch.object(worker,"config_status"):
+            worker.scan_v9(s,c,universe,{},self.now)
+        row=s["v9_data_health"]["pairs"]["BTC-USDT-SWAP"]
+        self.assertEqual(row["last_result"],"OK")
+        self.assertIsNotNone(row["last_success_at"])
+        self.assertEqual(row["last_reason"],"")
+        self.assertEqual(s["cash"],original)
+        self.assertEqual(len(s["positions"]),0)
 
 if __name__ == "__main__":
     unittest.main()
