@@ -108,6 +108,41 @@ def close(s,p,px,why):
 def stop_exposure(positions):
  # Potential remaining loss at stops, including estimated exit fees; conservative and non-negative.
  return sum(max(0.,p["direction"]*p["notional"]*(p["entry"]-p["stop"])/p["entry"] + p["notional"]*(p["stop"]/p["entry"])*.0005) for p in positions)
+def health_stamp():
+ return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def health_record(pair,stage,ok,reason_code="",reason="",**details):
+ # Persist diagnostics only; never change entry, exit or sizing conditions.
+ stamp=health_stamp()
+ stages=pair.setdefault("stages",{})
+ previous=stages.get(stage,{})
+ stages[stage]={"status":"OK" if ok else "ERROR","last_attempt_at":stamp,
+  "last_success_at":stamp if ok else previous.get("last_success_at"),
+  "reason_code":reason_code,"reason":reason,**details}
+ pair.update({"last_result":"OK" if ok else "ERROR","last_stage":stage,
+  "last_reason_code":reason_code,"last_reason":reason,"last_checked_at":stamp})
+ if ok:pair["last_success_at"]=stamp
+def health_candles(pair,q,bar,interval,now,minimum):
+ d,info=v9.closed_bars_diagnosed(candles(q,bar),interval,now)
+ if len(d)<minimum:
+  code=info["reason_code"] or "INSUFFICIENT_HISTORY"
+  reason=info["reason"] or f"{len(d)} geçerli kapanmış mum var; en az {minimum} gerekli."
+  health_record(pair,bar,False,code,reason,received_closed=info["received_closed"],valid_closed=len(d),minimum=minimum)
+ else:
+  health_record(pair,bar,True,received_closed=info["received_closed"],valid_closed=len(d),minimum=minimum)
+ return d
+def health_exception(pair,stage,exc):
+ # Don't store raw request headers, URLs, or arbitrary exception contents.
+ if isinstance(exc,requests.RequestException):
+  response=getattr(exc,"response",None)
+  status=getattr(response,"status_code",None)
+  code="API_ERROR"
+  reason=f"HTTP/API isteği başarısız ({type(exc).__name__}"+(f", HTTP {status}" if status is not None else "")+")."
+ elif isinstance(exc,RuntimeError):
+  code="API_ERROR";reason="API veya veri kontrolü başarısız (RuntimeError)."
+ else:
+  code="INVALID_RESPONSE";reason=f"Veri okunamadı veya geçersiz yanıt ({type(exc).__name__})."
+ health_record(pair,stage,False,code,reason)
+
 def scan_v9(s,c,u,quotes,now):
  # Strategy parameters fixed to keep the 100-trade experiment comparable.
  n=max(1,min(60,int(c.get("scan_count",60))))
@@ -119,10 +154,15 @@ def scan_v9(s,c,u,quotes,now):
   s["day_start"]=s["cash"]+sum(p["margin"]+p["direction"]*p["notional"]*(quotes.get(p["inst"],p["entry"])/p["entry"]-1) for p in s["positions"])
  eq=s["cash"]+sum(p["margin"]+p["direction"]*p["notional"]*(quotes.get(p["inst"],p["entry"])/p["entry"]-1) for p in s["positions"])
  closed,active=v9.cohort_counts(s)
+ health=None
  def finish(status,msg):
   closed,active=v9.cohort_counts(s)
   s["seen"]=s["seen"][-1500:]
   s["last_scan"]=datetime.now(timezone.utc).isoformat(timespec="seconds")
+  if health is not None:
+   health["completed_at"]=s["last_scan"]
+   health["run_status"]=status
+   s["v9_data_health"]=health
   save(s)
   msg=f"{v9.LABEL} | max_positions={m} closed={closed}/100 active={active} | "+msg
   config_status(c,status,msg);print(status+" "+msg)
@@ -133,22 +173,36 @@ def scan_v9(s,c,u,quotes,now):
  if s["day_start"]-eq>=15:
   finish("DAILY_STOP","Günlük 15 USDT zarar eşiği; yeni giriş yok.");return
  universe=[x for x in u if v9.is_crypto_swap(x["id"],x.get("category"))][:n]
+ # Keep the most recent observations for the current universe only. Cached/skipped
+ # pairs retain previous success and error metadata; do not invent a new check.
+ old=s.get("v9_data_health",{})
+ old_pairs=old.get("pairs",{}) if isinstance(old,dict) else {}
+ pairs={}
+ for x in universe:
+  q=x["id"]
+  pair=old_pairs.get(q,{})
+  pairs[q]={**pair,"scan_status":"NOT_CHECKED","scan_note":"Bu turda henüz değerlendirilmedi."}
+ health={"version":1,"started_at":health_stamp(),"universe":[x["id"] for x in universe],"pairs":pairs}
  opened=checked=trend_pass=signals=errors=skipped=0
  seen=set(s["seen"])
  expected=str(pd.Timestamp(now).floor("4h")-pd.Timedelta(hours=4))
  for x in universe:
   if not v9.may_open(s) or len(s["positions"])>=m or s["cash"]<10:break
-  q=x["id"];key=f"V9|{q}|{expected}"
+  q=x["id"];key=f"V9|{q}|{expected}";pair=pairs[q]
   if key in seen or any(p["inst"]==q for p in s["positions"]):
+   pair.update({"scan_status":"SKIPPED","scan_note":"Aynı 4H mumunda daha önce değerlendirildi." if key in seen else "Açık pozisyon mevcut."})
    skipped+=1;continue
+  pair.update({"scan_status":"CHECKED","scan_note":"Bu turda veri kontrolü yapıldı."})
+  stage="1Dutc"
   try:
-   d=v9.closed_bars(candles(q,"1Dutc"),"1D",now)
+   d=health_candles(pair,q,"1Dutc","1D",now,210)
    if len(d)<210:errors+=1;continue
    direction,daily_volume=v9.daily_direction(d);checked+=1
    if not direction:
     s["seen"].append(key);seen.add(key);continue
    trend_pass+=1
-   d4=v9.closed_bars(candles(q,"4H"),"4h",now)
+   stage="4H"
+   d4=health_candles(pair,q,"4H","4h",now,40)
    if len(d4)<40:errors+=1;continue
    result=v9.entry_signal(d4,direction)
    if not result:
@@ -156,10 +210,14 @@ def scan_v9(s,c,u,quotes,now):
    signals+=1
    # Only enter on a fresh public ticker and while still in the same 4H window.
    if pd.Timestamp.now(tz="UTC").floor("4h") != pd.Timestamp(now).floor("4h"):break
+   stage="ticker"
    ticker=okx("/api/v5/market/ticker",{"instId":q})
-   if not ticker:errors+=1;continue
+   if not ticker:
+    health_record(pair,stage,False,"EMPTY_TICKER","Güncel fiyat yanıtı boş.");errors+=1;continue
    px=float(ticker[0]["last"]);atr=result["atr"]
-   if not np.isfinite(px) or px<=0:errors+=1;continue
+   if not np.isfinite(px) or px<=0:
+    health_record(pair,stage,False,"INVALID_TICKER","Güncel fiyat geçersiz.");errors+=1;continue
+   health_record(pair,stage,True)
    # Do not chase a stale signal; if price returns, allow the next scan to re-evaluate.
    if abs(px-result["signal_close"])>.25*atr:continue
    s["seen"].append(key);seen.add(key)
@@ -175,6 +233,7 @@ def scan_v9(s,c,u,quotes,now):
    margin=notional/5;fee=notional*.0005
    if notional<10 or margin+fee>s["cash"]:continue
    # If user paused/changed the strategy during a long scan, stop adding positions.
+   stage="config"
    latest=config()
    if not latest.get("enabled") or latest.get("strategy")!=v9.LABEL:break
    evidence={"V9 Günlük hacim x":round(daily_volume,4),"V9 4H hacim x":round(result["entry_volume_ratio"],4),
@@ -187,6 +246,7 @@ def scan_v9(s,c,u,quotes,now):
     "time":datetime.now(timezone.utc).isoformat(timespec="seconds"),"bar":result["bar"],"v9_evidence":evidence})
    opened+=1
   except (ValueError,KeyError,TypeError,IndexError,RuntimeError,requests.RequestException) as exc:
+   health_exception(pair,stage,exc)
    errors+=1;print(f"V9 data skip {q}: {type(exc).__name__}")
  status="DATA_ERROR" if (not universe or (errors and not checked and not skipped and len(s["positions"])<m)) else "OK"
  finish(status,f"eligible={len(universe)} checked={checked} trend={trend_pass} signals={signals} opened={opened} skipped={skipped} data_errors={errors}")
