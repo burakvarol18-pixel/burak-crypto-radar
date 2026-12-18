@@ -124,7 +124,7 @@ def scan_v9(s,c,u,quotes,now):
   s["seen"]=s["seen"][-1500:]
   s["last_scan"]=datetime.now(timezone.utc).isoformat(timespec="seconds")
   save(s)
-  msg=f"{v9.LABEL} | closed={closed}/100 active={active} | "+msg
+  msg=f"{v9.LABEL} | max_positions={m} closed={closed}/100 active={active} | "+msg
   config_status(c,status,msg);print(status+" "+msg)
  if closed>=v9.TARGET_CLOSED:
   finish("TEST_COMPLETE","100 kapanış tamamlandı; yeni giriş yok.");return
