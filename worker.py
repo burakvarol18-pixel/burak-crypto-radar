@@ -16,7 +16,7 @@ def uni():
   if i.get("state")!="live" or not q.endswith("-USDT-SWAP") or not t:continue
   try:px=float(t["last"]);v=px*float(t.get("volCcy24h") or 0)
   except:continue
-  if px>0 and v>0:z.append({"id":q,"px":px,"vol":v})
+  if px>0 and v>0:z.append({"id":q,"px":px,"vol":v,"category":str(i.get("instCategory",""))})
  return sorted(z,key=lambda x:x["vol"],reverse=True)
 def candles(q,bar="1H"):
  x=okx("/api/v5/market/candles",{"instId":q,"bar":bar,"limit":"300"});x=[r for r in x if len(r)>=9]
@@ -85,7 +85,7 @@ def config():
 def config_status(c,status,msg):
  # Only update worker-owned status fields, not stale strategy/settings.
  stamp=datetime.now(timezone.utc).isoformat(timespec="seconds")
- row={"last_run_at":stamp,"last_status":status,"last_message":("V9 | "+msg)[:300]}
+ row={"last_run_at":stamp,"last_status":status,"last_message":("V9 | crypto_category=1 | "+msg)[:300]}
  r=requests.patch(U+"/rest/v1/paper_bot_config",headers=hdr(),params={"account_id":"eq."+A},json=row,timeout=15);r.raise_for_status()
 def clear_manual(inst):
  # Clear the exact processed request; don't erase a newly queued different request.
@@ -132,7 +132,7 @@ def scan_v9(s,c,u,quotes,now):
   finish("TARGET_PENDING","Son açık işlemlerin kapanması bekleniyor.");return
  if s["day_start"]-eq>=15:
   finish("DAILY_STOP","Günlük 15 USDT zarar eşiği; yeni giriş yok.");return
- universe=[x for x in u if v9.is_crypto_swap(x["id"])][:n]
+ universe=[x for x in u if v9.is_crypto_swap(x["id"],x.get("category"))][:n]
  opened=checked=trend_pass=signals=errors=skipped=0
  seen=set(s["seen"])
  expected=str(pd.Timestamp(now).floor("4h")-pd.Timedelta(hours=4))
