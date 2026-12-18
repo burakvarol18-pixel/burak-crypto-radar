@@ -1459,7 +1459,7 @@ on conflict (account_id) do nothing;""", language="sql")
                 if is_v9:
                     rr, mp = v9.REWARD_RATIO, v9.MAX_POSITIONS
                     st.caption("1D UTC coin EMA50/200 + tepe/dip yapısı ve hacim ≥ 1x · 4H Fib 0,500–0,618 dönüşü · düzeltme hacmi < impuls hacmi · giriş hacmi ≥ 1,5x.")
-                    st.caption("Sabit test kuralları: R:R 1:4 · maksimum 5 pozisyon · 100 kapanış · yalnızca tanımlı kripto USDT perpetual pariteleri. Stop 1,5 × 4H ATR · sanal 5x · günlük ve açık risk eşiği 15 USDT.")
+                    st.caption("Sabit test kuralları: R:R 1:4 · maksimum 5 pozisyon · 100 kapanış · yalnızca OKX tarafından kripto olarak sınıflandırılmış USDT perpetual pariteleri. Stop 1,5 × 4H ATR · sanal 5x · günlük ve açık risk eşiği 15 USDT.")
                 else:
                     rr = st.selectbox("Risk / Ödül", [2,3,4,5], index=[2,3,4,5].index(int(bot["reward_ratio"])),
                                       format_func=lambda x:f"1:{x}")
