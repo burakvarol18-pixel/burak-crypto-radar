@@ -1396,6 +1396,75 @@ def paper_scan(state, cfg, universe, max_coins, reward_ratio, max_positions=5, a
     return f"Tarama tamamlandı: {max_coins} hacimli pariteye kadar kontrol; {opened} yeni sanal pozisyon; {errors} veri/analiz hatası."
 
 
+def render_v9_data_health(state):
+    st.markdown("#### 🩺 Veri Sağlığı — V9")
+    health = state.get("v9_data_health")
+    if not isinstance(health, dict):
+        st.info("Henüz parite bazında veri sağlığı kaydı yok. Yeni worker taraması sonrası burada görünecek.")
+        return
+    pairs = health.get("pairs", {})
+    if not pairs:
+        st.warning("Son taramada uygun kripto parite listesi alınamadı.")
+        return
+
+    def local_time(value):
+        if not value:
+            return "—"
+        try:
+            return pd.to_datetime(value, utc=True).tz_convert("Europe/Istanbul").strftime("%d.%m %H:%M:%S")
+        except (ValueError, TypeError):
+            return "—"
+
+    stage_labels = {"1Dutc": "Günlük (UTC)", "4H": "4 saatlik", "ticker": "Anlık fiyat", "config": "Bot ayarı"}
+    scan_labels = {"CHECKED": "Kontrol edildi", "SKIPPED": "Atlandı", "NOT_CHECKED": "Kontrol edilmedi"}
+    rows = []
+    for symbol in health.get("universe", list(pairs)):
+        pair = pairs.get(symbol, {})
+        result = pair.get("last_result")
+        stage = pair.get("last_stage", "")
+        stages = pair.get("stages", {})
+        detail = stages.get(stage, {})
+        valid = detail.get("valid_closed")
+        received = detail.get("received_closed")
+        minimum = detail.get("minimum")
+        candles = (f"{valid}/{minimum} (alınan {received})" if minimum is not None else "—")
+        rows.append({
+            "Parite": symbol,
+            "Son veri kontrolü": "Hata" if result == "ERROR" else "Başarılı" if result == "OK" else "Kayıt yok",
+            "Bu tur": scan_labels.get(pair.get("scan_status"), "—"),
+            "Aşama": stage_labels.get(stage, "—"),
+            "Hata nedeni": pair.get("last_reason") or "—",
+            "Geçerli / gerekli mum": candles,
+            "Son kontrol (TR)": local_time(pair.get("last_checked_at")),
+            "Son başarılı alım (TR)": local_time(pair.get("last_success_at")),
+            "1D son başarı (TR)": local_time(stages.get("1Dutc", {}).get("last_success_at")),
+            "4H son başarı (TR)": local_time(stages.get("4H", {}).get("last_success_at")),
+            "Fiyat son başarı (TR)": local_time(stages.get("ticker", {}).get("last_success_at")),
+            "Tarama notu": pair.get("scan_note", "—")
+        })
+    frame = pd.DataFrame(rows)
+    error_count = int((frame["Son veri kontrolü"] == "Hata").sum())
+    ok_count = int((frame["Son veri kontrolü"] == "Başarılı").sum())
+    unknown_count = len(frame)-error_count-ok_count
+    h1,h2,h3 = st.columns(3)
+    h1.metric("Hatalı veri", error_count)
+    h2.metric("Son kontrol başarılı", ok_count)
+    h3.metric("Henüz kayıt yok", unknown_count)
+    st.caption("Son veri taraması (TR): " + local_time(health.get("completed_at")) +
+               " · " + str(len(frame)) + " parite. Başarılı veri sinyal veya kazanç garantisi değildir.")
+    st.caption("Atlanan paritelerde yeni veri isteği yapılmaz; önceki kontrolün sonucu ve zamanı korunur. Eski taramaların geriye dönük ayrıntıları yoktur.")
+    scope = st.selectbox("Parite filtresi", ["Tümü", "Hatalı", "Başarılı", "Kayıt yok"], key="v9_health_filter")
+    if scope != "Tümü":
+        value = "Hata" if scope == "Hatalı" else scope
+        frame = frame[frame["Son veri kontrolü"] == value]
+    if frame.empty:
+        st.info("Bu filtreye uygun parite yok.")
+    else:
+        order = {"Hata": 0, "Kayıt yok": 1, "Başarılı": 2}
+        frame = frame.assign(_order=frame["Son veri kontrolü"].map(order)).sort_values(["_order","Parite"]).drop(columns="_order")
+        st.dataframe(frame, use_container_width=True, hide_index=True)
+
+
 with paper_tab:
     st.subheader("🧪 Paper Trading V9 — 7/24 Render Worker")
     st.caption("Render worker 5 dakikada bir bağımsız çalışır; bilgisayarın ve Streamlit kapalı olsa da Supabase'deki sanal hesabı yönetir. Gerçek OKX emri göndermez.")
@@ -1439,6 +1508,8 @@ on conflict (account_id) do nothing;""", language="sql")
                 st.caption("Son worker çalışması: " + (str(last) if last else "henüz kaydedilmedi") +
                            " · Durum: " + str(bot.get("last_status") or "—") +
                            " · " + str(bot.get("last_message") or ""))
+                if bot.get("strategy") == v9.LABEL:
+                    render_v9_data_health(ps)
                 v9_closed, v9_open = v9.cohort_counts(ps)
                 st.markdown("#### V9 bağımsız test")
                 v1,v2,v3 = st.columns(3)
