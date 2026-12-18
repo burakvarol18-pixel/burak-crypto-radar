@@ -5,7 +5,7 @@ import pandas as pd
 
 LABEL = "V9 Trend + Fibonacci + Volume"
 TARGET_CLOSED = 100
-MAX_POSITIONS = 5
+MAX_POSITIONS = 15
 REWARD_RATIO = 4
 ENTRY_VOLUME = 1.5
 # OKX instruments metadata classifies the base asset; unknown categories fail closed.
