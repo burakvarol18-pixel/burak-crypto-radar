@@ -97,7 +97,10 @@ class Rules(unittest.TestCase):
         self.assertFalse(v9.may_open(state))
         self.assertEqual(v9.cohort_counts(state),(99,1))
         state["trades"]=[{"Strateji":"old"}]*240
-        state["positions"]=[{"strategy":"old"}]*5
+        self.assertEqual(v9.MAX_POSITIONS,15)
+        state["positions"]=[{"strategy":"old"}]*14
+        self.assertTrue(v9.may_open(state))
+        state["positions"].append({"strategy":"old"})
         self.assertFalse(v9.may_open(state))
 
     def test_worker_paper_integration_and_duplicate_guard(self):
