@@ -11,6 +11,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+import strategy_v9 as v9
 
 st.set_page_config(page_title="Burak Crypto Radar V6.8 — OKX + BIST", page_icon="📡", layout="wide")
 st.markdown("""
@@ -1396,17 +1397,19 @@ def paper_scan(state, cfg, universe, max_coins, reward_ratio, max_positions=5, a
 
 
 with paper_tab:
-    st.subheader("🧪 Paper Trading V8.0 — 7/24 Render Worker")
+    st.subheader("🧪 Paper Trading V9 — 7/24 Render Worker")
     st.caption("Render worker 5 dakikada bir bağımsız çalışır; bilgisayarın ve Streamlit kapalı olsa da Supabase'deki sanal hesabı yönetir. Gerçek OKX emri göndermez.")
     paper_creds = okx_account_secrets()
     if not paper_creds.get("dashboard_password") or not st.session_state.get("okx_account_unlocked", False):
         st.info("Bu sekme için önce 🔐 OKX Hesabım bölümünde panel şifrenle giriş yap.")
     else:
         try:
-            if not st.session_state.get("paper_db_loaded", False):
-                saved = paper_db_load()
-                if saved is not None: st.session_state["paper_v62"] = saved
-                st.session_state["paper_db_loaded"] = True
+            # The worker is the sole writer. Refresh from the database on each UI rerun.
+            st.button("🔄 Paper Bot verilerini yenile", key="paper_v9_refresh")
+            saved = paper_db_load()
+            if saved is None:
+                raise RuntimeError("Kalıcı sanal hesap kaydı bulunamadı.")
+            st.session_state["paper_v62"] = saved
             ps = paper_state()
             long_btc_filter_audit(ps.get("trades", []))
             bot = paper_bot_config_load()
@@ -1436,23 +1439,43 @@ on conflict (account_id) do nothing;""", language="sql")
                 st.caption("Son worker çalışması: " + (str(last) if last else "henüz kaydedilmedi") +
                            " · Durum: " + str(bot.get("last_status") or "—") +
                            " · " + str(bot.get("last_message") or ""))
+                v9_closed, v9_open = v9.cohort_counts(ps)
+                st.markdown("#### V9 bağımsız test")
+                v1,v2,v3 = st.columns(3)
+                v1.metric("V9 kapanan işlem", f"{v9_closed}/{v9.TARGET_CLOSED}")
+                v2.metric("V9 açık işlem", v9_open)
+                v3.metric("Önceki işlemler", len(ps.get("trades", []))-v9_closed)
+                st.progress(min(1.0, v9_closed/v9.TARGET_CLOSED))
+                if v9_closed >= v9.TARGET_CLOSED:
+                    st.success("100 kapanış tamamlandı. V9 artık yeni pozisyon açmaz.")
+                elif v9_closed+v9_open >= v9.TARGET_CLOSED:
+                    st.info("100 işlem kotası doldu; son açık işlemlerin kapanması bekleniyor.")
                 enabled = st.toggle("7/24 Paper Bot", value=bool(bot["enabled"]))
-                rr = st.selectbox("Risk / Ödül", [2,3,4,5], index=[2,3,4,5].index(int(bot["reward_ratio"])),
-                                  format_func=lambda x:f"1:{x}")
-                mp = st.selectbox("📂 Maksimum açık pozisyon", list(range(1,51)),
-                                  index=max(0,min(49,int(bot["max_positions"])-1)))
+                strategies = ["NKRAL1", "Mevcut Radar", v9.LABEL]
+                selected = bot.get("strategy")
+                bot_strategy = st.selectbox("🤖 Otomatik bot stratejisi", strategies,
+                                           index=strategies.index(selected) if selected in strategies else 0)
+                is_v9 = bot_strategy == v9.LABEL
+                if is_v9:
+                    rr, mp = v9.REWARD_RATIO, v9.MAX_POSITIONS
+                    st.caption("1D UTC coin EMA50/200 + tepe/dip yapısı ve hacim ≥ 1x · 4H Fib 0,500–0,618 dönüşü · düzeltme hacmi < impuls hacmi · giriş hacmi ≥ 1,5x.")
+                    st.caption("Sabit test kuralları: R:R 1:4 · maksimum 5 pozisyon · 100 kapanış · yalnızca tanımlı kripto USDT perpetual pariteleri. Stop 1,5 × 4H ATR · sanal 5x · günlük ve açık risk eşiği 15 USDT.")
+                else:
+                    rr = st.selectbox("Risk / Ödül", [2,3,4,5], index=[2,3,4,5].index(int(bot["reward_ratio"])),
+                                      format_func=lambda x:f"1:{x}")
+                    mp = st.selectbox("📂 Maksimum açık pozisyon", list(range(1,51)),
+                                      index=max(0,min(49,int(bot["max_positions"])-1)))
+                    st.caption("V8: NKRAL1 + 4H veya Radar + Fib + BTC LONG; eski test kayıtları korunur.")
                 sc = st.select_slider("Hacme göre taranacak coin", [10,20,30,40,50,60],
                                       value=int(bot["scan_count"]) if int(bot["scan_count"]) in [10,20,30,40,50,60] else 30)
-                c1,c2 = st.columns(2)
-                sens = c1.number_input("NKRAL hassasiyet", .1, 10., float(bot.get("nk_sens",1.)), .1)
-                atrp = c2.number_input("NKRAL ATR periyodu", 1, 100, int(bot.get("nk_atr",10)), 1)
-                st.caption("V8.4: NKRAL1 + 4H veya Mevcut Radar + Fib (kapanmış 1H ve 4H mum, her iki Fibonacci teyidi 1 ATR). Mevcut Radar testinde 50 kapanış sonrası yeni giriş durur. Stop 1,5 ATR · 5x · toplam açık stop riski azami 15 USDT.")
-                bot_strategy = st.selectbox("🤖 Otomatik bot stratejisi", ["NKRAL1","Mevcut Radar"], index=0 if bot.get("strategy")!="Mevcut Radar" else 1)
+                sens,atrp = float(bot.get("nk_sens",1.)),int(bot.get("nk_atr",10))
+                if bot_strategy == "NKRAL1":
+                    c1,c2 = st.columns(2)
+                    sens = c1.number_input("NKRAL hassasiyet", .1, 10., sens, .1)
+                    atrp = c2.number_input("NKRAL ATR periyodu", 1, 100, atrp, 1)
                 if st.button("💾 7/24 ayarlarını kaydet", type="primary", use_container_width=True):
                     paper_bot_config_save({"enabled":enabled,"strategy":bot_strategy,"reward_ratio":rr,
-                                           "max_positions":mp,"scan_count":sc,"nk_sens":sens,"nk_atr":atrp,
-                                           "last_run_at":bot.get("last_run_at"),"last_status":bot.get("last_status"),
-                                           "last_message":bot.get("last_message")})
+                                           "max_positions":mp,"scan_count":sc,"nk_sens":sens,"nk_atr":atrp})
                     st.success("Ayarlar Supabase'e kaydedildi; sonraki Render turunda uygulanacak.")
                     st.rerun()
                 try:
@@ -1482,7 +1505,11 @@ on conflict (account_id) do nothing;""", language="sql")
                     st.divider()
                     st.subheader("📊 Performans Analizi")
                     st.caption("Yalnızca kapanmış sanal işlemler hesaplanır; açık pozisyonların gerçekleşmemiş P&L'si bu bölüme dahil değildir.")
-                    perf = hist.copy()
+                    scopes = ["Tüm işlem geçmişi", v9.LABEL]
+                    scope = st.selectbox("Performans kapsamı", scopes, index=1 if bot.get("strategy")==v9.LABEL else 0)
+                    perf = hist[hist["Strateji"]==v9.LABEL].copy() if scope==v9.LABEL else hist.copy()
+                    if perf.empty and scope==v9.LABEL:
+                        st.info("V9 henüz kapanmış işlem üretmedi. Önceki 240 işlem ayrı tutuluyor.")
                     perf["Net P&L (USDT)"] = pd.to_numeric(perf["Net P&L (USDT)"], errors="coerce")
                     perf = perf.dropna(subset=["Net P&L (USDT)"])
                     if not perf.empty:
@@ -1567,9 +1594,9 @@ on conflict (account_id) do nothing;""", language="sql")
                 m2.metric("Tahmini compute", f"~$ {compute_est:.2f}")
                 m3.metric("Tahmini Render", f"~$ {render_est:.2f}/ay")
                 st.caption("Hesap: 5 dakikada bir çalışma × seçilen ortalama süre × $0.00016/dk; Cron için $1/ay minimum varsayılmıştır. Vergi, tarife değişikliği ve limit aşımı dahil değildir.")
-                st.warning("V8 worker 5 dakikalık anlık fiyat örnekleriyle stop/hedef kontrol eder; iki kontrol arasında seviyeye dokunup geri dönen fiyatı kaçırabilir.")
+                st.warning("Worker 5 dakikalık anlık fiyat örnekleriyle stop/hedef kontrol eder; iki kontrol arasında seviyeye dokunup geri dönen fiyatı kaçırabilir.")
         except (RuntimeError, ValueError, KeyError, requests.RequestException) as exc:
-            st.error("V8 Paper kontrol paneli yüklenemedi: " + str(exc))
+            st.error("Paper kontrol paneli yüklenemedi: " + str(exc))
 
 
 # The whale tab uses only public OKX market aggregates, never private wallets.
