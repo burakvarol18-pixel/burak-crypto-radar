@@ -8,25 +8,11 @@ TARGET_CLOSED = 100
 MAX_POSITIONS = 5
 REWARD_RATIO = 4
 ENTRY_VOLUME = 1.5
-# Deliberately conservative explicit crypto universe, not all USDT swaps.
-# Unknown, equity, commodity and index symbols fail closed.
-CRYPTO_BASES = frozenset("""
-BTC ETH SOL XRP BNB DOGE ADA AVAX TRX LINK DOT TON BCH LTC SUI HBAR XLM
-UNI AAVE NEAR ETC ATOM INJ ICP FIL APT ARB OP SEI TIA WLD PEPE SHIB
-BONK FLOKI WIF POL MATIC RENDER RNDR FET TAO GRT STX IMX LDO ENA JUP
-JTO PYTH PENDLE ONDO CRV MKR SKY COMP SNX DYDX SUSHI 1INCH ENS ZRO
-ZK STRK NOT AXS SAND MANA GALA GMT CHZ FLOW THETA EGLD KAS ALGO XTZ
-XMR ZEC DASH EOS IOTA KAVA RUNE LUNC LUNA CAKE BSV NEO QTUM IOST
-CELO CFX NEO MINA ROSE ASTR BLUR MAGIC GMX AR MNT BERA IP HYPE
-VIRTUAL MORPHO W 1000PEPE 1000SHIB 1000BONK 1000FLOKI 1000SATS
-SATS OM ORDI TRB RSR API3 BAT ZRX LPT MASK ACH YFI LRC AUDIO APE
-MELANIA TRUMP PENGU PUMP FARTCOIN POPCAT MOODENG GOAT BRETT MOG
-""".split())
-
-
-def is_crypto_swap(inst):
+# OKX instruments metadata classifies the base asset; unknown categories fail closed.
+# https://www.okx.com/docs-v5/en/ (GET /api/v5/public/instruments, instCategory)
+def is_crypto_swap(inst, category):
     parts = inst.split("-")
-    return len(parts) == 3 and parts[1:] == ["USDT", "SWAP"] and parts[0] in CRYPTO_BASES
+    return len(parts) == 3 and parts[1:] == ["USDT", "SWAP"] and str(category) == "1"
 
 
 def closed_bars(data, interval, now):
