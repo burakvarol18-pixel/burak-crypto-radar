@@ -15,29 +15,47 @@ def is_crypto_swap(inst, category):
     return len(parts) == 3 and parts[1:] == ["USDT", "SWAP"] and str(category) == "1"
 
 
-def closed_bars(data, interval, now):
-    """Only complete, current, contiguous, valid OHLC and quote-volume candles."""
+def closed_bars_diagnosed(data, interval, now):
+    """Same closed-bar acceptance rules, with an explicit rejection reason."""
     d = data.loc[data["confirm"].astype(str).eq("1")].sort_values("date").copy()
     d = d.drop_duplicates("date", keep=False).reset_index(drop=True)
+    count = len(d)
+    info = {"received_closed": count, "valid_closed": 0, "reason_code": "", "reason": ""}
+    def reject(code, reason):
+        return d.iloc[0:0], {**info, "reason_code": code, "reason": reason}
     if d.empty:
-        return d
+        return reject("NO_CLOSED", "Kapanmış ve benzersiz mum bulunamadı.")
     cols = ["open", "high", "low", "close", "qv"]
     d[cols] = d[cols].apply(pd.to_numeric, errors="coerce")
-    valid = (
-        np.isfinite(d[cols]).all(axis=1)
-        & (d[["open", "high", "low", "close"]] > 0).all(axis=1)
-        & (d.qv > 0)
+    price_cols = ["open", "high", "low", "close"]
+    price_valid = (
+        np.isfinite(d[price_cols]).all(axis=1)
+        & (d[price_cols] > 0).all(axis=1)
         & (d.high >= d[["open", "close", "low"]].max(axis=1))
         & (d.low <= d[["open", "close", "high"]].min(axis=1))
     )
-    if not valid.all():
-        return d.iloc[0:0]
+    volume_valid = np.isfinite(d.qv) & (d.qv > 0)
+    bad_price, bad_volume = int((~price_valid).sum()), int((~volume_valid).sum())
+    if bad_price or bad_volume:
+        if bad_price and bad_volume:
+            return reject("INVALID_PRICE_VOLUME", f"{bad_price} geçersiz fiyat mumu, {bad_volume} geçersiz hacim mumu.")
+        if bad_price:
+            return reject("INVALID_OHLC", f"{bad_price} mumda fiyat/OHLC geçersiz.")
+        return reject("INVALID_VOLUME", f"{bad_volume} mumda hacim eksik, sıfır veya geçersiz.")
     delta = pd.Timedelta(interval)
     now = pd.Timestamp(now)
     expected = now.floor(interval) - delta
-    if d.date.iloc[-1] != expected or not d.date.diff().iloc[1:].eq(delta).all():
-        return d.iloc[0:0]
-    return d
+    if d.date.iloc[-1] != expected:
+        return reject("STALE_CANDLE", f"Son kapanmış mum güncel değil: {d.date.iloc[-1]}; beklenen {expected}.")
+    gaps = int((~d.date.diff().iloc[1:].eq(delta)).sum())
+    if gaps:
+        return reject("CANDLE_GAP", f"Mum serisinde {gaps} zaman aralığı boşluğu var.")
+    return d, {**info, "valid_closed": len(d)}
+
+
+def closed_bars(data, interval, now):
+    """Only complete, current, contiguous, valid OHLC and quote-volume candles."""
+    return closed_bars_diagnosed(data, interval, now)[0]
 
 
 def pivots(d, col, high, width=2):
