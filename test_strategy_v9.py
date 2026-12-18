@@ -88,9 +88,9 @@ class Rules(unittest.TestCase):
 
     def test_crypto_only_and_target(self):
         for q in ["BTC-USDT-SWAP","SOL-USDT-SWAP","ETH-USDT-SWAP"]:
-            self.assertTrue(v9.is_crypto_swap(q))
-        for q in ["XAU-USDT-SWAP","AAPL-USDT-SWAP","SPX-USDT-SWAP","BTC-USDC-SWAP","UNKNOWN-USDT-SWAP"]:
-            self.assertFalse(v9.is_crypto_swap(q))
+            self.assertTrue(v9.is_crypto_swap(q,"1"))
+        for q,category in [("XAU-USDT-SWAP","4"),("AAPL-USDT-SWAP","3"),("SPX-USDT-SWAP","3"),("BTC-USDC-SWAP","1"),("UNKNOWN-USDT-SWAP",""),("IP-USDT-SWAP","3")]:
+            self.assertFalse(v9.is_crypto_swap(q,category))
         state={"trades":[{"Strateji":"old"}]*240+[{"Strateji":v9.LABEL}]*99,"positions":[]}
         self.assertTrue(v9.may_open(state))
         state["positions"]=[{"strategy":v9.LABEL}]
@@ -112,7 +112,7 @@ class Rules(unittest.TestCase):
         import worker
         c={"enabled":True,"strategy":v9.LABEL,"scan_count":60,"max_positions":15,"reward_ratio":3}
         s={"cash":1786.0638467635595,"trades":[{"Strateji":"old"}]*240,"positions":[],"seen":[]}
-        universe=[{"id":"AAPL-USDT-SWAP","px":106,"vol":10000},{"id":"BTC-USDT-SWAP","px":106,"vol":1000}]
+        universe=[{"id":"AAPL-USDT-SWAP","px":106,"vol":10000,"category":"3"},{"id":"BTC-USDT-SWAP","px":106,"vol":1000,"category":"1"}]
         with patch.object(worker,"candles",side_effect=lambda q,bar:daily(self.now) if bar=="1Dutc" else fib(self.now)) as candles, \
              patch.object(worker,"okx",return_value=[{"last":"106"}]) as okx, \
              patch.object(worker,"save"),patch.object(worker,"config_status"),patch.object(worker,"config",return_value=c):
