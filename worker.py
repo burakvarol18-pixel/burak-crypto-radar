@@ -1,9 +1,10 @@
-"""V8.0 Render cron paper worker. Public OKX data only; NO real orders."""
+"""V9 Render cron paper worker. Public OKX data only; NO real orders."""
 import os,json
 from datetime import datetime,timezone
 import numpy as np,pandas as pd,requests
+import strategy_v9 as v9
 U=os.environ["SUPABASE_URL"].rstrip("/"); K=os.environ["SUPABASE_SECRET_KEY"]; A="burak_paper_main"
-H={"User-Agent":"BurakCryptoRadarWorker/8.0","accept":"application/json"}
+H={"User-Agent":"BurakCryptoRadarWorker/9.0","accept":"application/json"}
 def okx(path,p=None):
  r=requests.get("https://www.okx.com"+path,params=p,headers=H,timeout=18);r.raise_for_status();x=r.json()
  if x.get("code")!="0":raise RuntimeError(str(x.get("msg")))
@@ -82,8 +83,13 @@ def config():
  if not x:raise RuntimeError("paper_bot_config missing")
  return x[0]
 def config_status(c,status,msg):
- h=hdr();h["Prefer"]="resolution=merge-duplicates,return=minimal";row={**c,"account_id":A,"last_run_at":datetime.now(timezone.utc).isoformat(timespec="seconds"),"last_status":status,"last_message":msg[:300],"updated_at":datetime.now(timezone.utc).isoformat(timespec="seconds")}
- r=requests.post(U+"/rest/v1/paper_bot_config",headers=h,params={"on_conflict":"account_id"},json=[row],timeout=15);r.raise_for_status()
+ # Only update worker-owned status fields, not stale strategy/settings.
+ stamp=datetime.now(timezone.utc).isoformat(timespec="seconds")
+ row={"last_run_at":stamp,"last_status":status,"last_message":("V9 | "+msg)[:300]}
+ r=requests.patch(U+"/rest/v1/paper_bot_config",headers=hdr(),params={"account_id":"eq."+A},json=row,timeout=15);r.raise_for_status()
+def clear_manual(inst):
+ # Clear the exact processed request; don't erase a newly queued different request.
+ r=requests.patch(U+"/rest/v1/paper_bot_config",headers=hdr(),params={"account_id":"eq."+A,"manual_close_inst":"eq."+inst},json={"manual_close_inst":None},timeout=15);r.raise_for_status()
 def load():
  r=requests.get(U+"/rest/v1/paper_trading_state",headers=hdr(),params={"account_id":"eq."+A},timeout=15);r.raise_for_status();x=r.json()
  if not x:raise RuntimeError("paper state missing")
@@ -94,19 +100,106 @@ def save(s):
 def close(s,p,px,why):
  fee=p["notional"]*(px/p["entry"])*.0005;pnl=p["direction"]*p["notional"]*(px/p["entry"]-1)-p["entry_fee"]-fee
  s["cash"]+=p["margin"]+p["direction"]*p["notional"]*(px/p["entry"]-1)-fee
- s["trades"].append({"Parite":p["inst"],"Yön":"LONG" if p["direction"]==1 else "SHORT","Strateji":p["strategy"],"Risk/Ödül":p.get("reward_ratio",2),"Giriş UTC":p["time"],"Çıkış UTC":datetime.now(timezone.utc).isoformat(timespec="seconds"),"Giriş":p["entry"],"Çıkış":px,"Net P&L (USDT)":round(pnl,4),"Çıkış nedeni":why});s["positions"].remove(p)
+ trade={"Parite":p["inst"],"Yön":"LONG" if p["direction"]==1 else "SHORT","Strateji":p["strategy"],"Risk/Ödül":p.get("reward_ratio",2),"Giriş UTC":p["time"],"Çıkış UTC":datetime.now(timezone.utc).isoformat(timespec="seconds"),"Giriş":p["entry"],"Çıkış":px,"Net P&L (USDT)":round(pnl,4),"Çıkış nedeni":why}
+ if p.get("strategy")==v9.LABEL:
+  trade.update(p.get("v9_evidence",{}))
+ s["trades"].append(trade);s["positions"].remove(p)
+
 def stop_exposure(positions):
  # Potential remaining loss at stops, including estimated exit fees; conservative and non-negative.
  return sum(max(0.,p["direction"]*p["notional"]*(p["entry"]-p["stop"])/p["entry"] + p["notional"]*(p["stop"]/p["entry"])*.0005) for p in positions)
+def scan_v9(s,c,u,quotes,now):
+ # Strategy parameters fixed to keep the 100-trade experiment comparable.
+ n=max(1,min(60,int(c.get("scan_count",60))))
+ m=min(v9.MAX_POSITIONS,max(1,int(c.get("max_positions",v9.MAX_POSITIONS))))
+ rr=v9.REWARD_RATIO
+ today=now.strftime("%Y-%m-%d");s.setdefault("seen",[])
+ if s.get("day")!=today:
+  s["day"]=today
+  s["day_start"]=s["cash"]+sum(p["margin"]+p["direction"]*p["notional"]*(quotes.get(p["inst"],p["entry"])/p["entry"]-1) for p in s["positions"])
+ eq=s["cash"]+sum(p["margin"]+p["direction"]*p["notional"]*(quotes.get(p["inst"],p["entry"])/p["entry"]-1) for p in s["positions"])
+ closed,active=v9.cohort_counts(s)
+ def finish(status,msg):
+  closed,active=v9.cohort_counts(s)
+  s["seen"]=s["seen"][-1500:]
+  s["last_scan"]=datetime.now(timezone.utc).isoformat(timespec="seconds")
+  save(s)
+  msg=f"{v9.LABEL} | closed={closed}/100 active={active} | "+msg
+  config_status(c,status,msg);print(status+" "+msg)
+ if closed>=v9.TARGET_CLOSED:
+  finish("TEST_COMPLETE","100 kapanış tamamlandı; yeni giriş yok.");return
+ if closed+active>=v9.TARGET_CLOSED:
+  finish("TARGET_PENDING","Son açık işlemlerin kapanması bekleniyor.");return
+ if s["day_start"]-eq>=15:
+  finish("DAILY_STOP","Günlük 15 USDT zarar eşiği; yeni giriş yok.");return
+ universe=[x for x in u if v9.is_crypto_swap(x["id"])][:n]
+ opened=checked=trend_pass=signals=errors=skipped=0
+ seen=set(s["seen"])
+ expected=str(pd.Timestamp(now).floor("4h")-pd.Timedelta(hours=4))
+ for x in universe:
+  if not v9.may_open(s) or len(s["positions"])>=m or s["cash"]<10:break
+  q=x["id"];key=f"V9|{q}|{expected}"
+  if key in seen or any(p["inst"]==q for p in s["positions"]):
+   skipped+=1;continue
+  try:
+   d=v9.closed_bars(candles(q,"1Dutc"),"1D",now)
+   if len(d)<210:errors+=1;continue
+   direction,daily_volume=v9.daily_direction(d);checked+=1
+   if not direction:
+    s["seen"].append(key);seen.add(key);continue
+   trend_pass+=1
+   d4=v9.closed_bars(candles(q,"4H"),"4h",now)
+   if len(d4)<40:errors+=1;continue
+   result=v9.entry_signal(d4,direction)
+   if not result:
+    s["seen"].append(key);seen.add(key);continue
+   signals+=1
+   # Only enter on a fresh public ticker and while still in the same 4H window.
+   if pd.Timestamp.now(tz="UTC").floor("4h") != pd.Timestamp(now).floor("4h"):break
+   ticker=okx("/api/v5/market/ticker",{"instId":q})
+   if not ticker:errors+=1;continue
+   px=float(ticker[0]["last"]);atr=result["atr"]
+   if not np.isfinite(px) or px<=0:errors+=1;continue
+   # Do not chase a stale signal; if price returns, allow the next scan to re-evaluate.
+   if abs(px-result["signal_close"])>.25*atr:continue
+   s["seen"].append(key);seen.add(key)
+   stop=px-direction*1.5*atr;target=px+direction*1.5*rr*atr
+   if min(stop,target)<=0:continue
+   frac=1.5*atr/px
+   eq=s["cash"]+sum(p["margin"] for p in s["positions"])
+   reserved=sum(p["margin"] for p in s["positions"]);avail=max(0.,eq*.8-reserved)
+   # 5 USDT modeled loss per trade, including entry and estimated stop fees.
+   loss_fraction=frac+.0005*(1+stop/px)
+   remaining=max(0.,15-stop_exposure(s["positions"])-sum(p.get("entry_fee",0.) for p in s["positions"]))
+   notional=min(5/loss_fraction,remaining/loss_fraction,eq*5*min(.16,.8/m),avail*5,s["cash"]*5*.95)
+   margin=notional/5;fee=notional*.0005
+   if notional<10 or margin+fee>s["cash"]:continue
+   # If user paused/changed the strategy during a long scan, stop adding positions.
+   latest=config()
+   if not latest.get("enabled") or latest.get("strategy")!=v9.LABEL:break
+   evidence={"V9 Günlük hacim x":round(daily_volume,4),"V9 4H hacim x":round(result["entry_volume_ratio"],4),
+    "V9 Düzeltme/impuls hacim":round(result["correction_volume_ratio"],4),"V9 Fib alt":result["zone_low"],
+    "V9 Fib üst":result["zone_high"],"V9 Swing başlangıcı":result["anchor_start"],"V9 Swing bitişi":result["anchor_end"],
+    "V9 Sinyal mumu UTC":result["bar"]}
+   s["cash"]-=margin+fee
+   s["positions"].append({"inst":q,"strategy":v9.LABEL,"risk_guard":"V9-paper-stop-15USDT","direction":direction,
+    "entry":px,"stop":stop,"target":target,"reward_ratio":rr,"notional":notional,"margin":margin,"entry_fee":fee,
+    "time":datetime.now(timezone.utc).isoformat(timespec="seconds"),"bar":result["bar"],"v9_evidence":evidence})
+   opened+=1
+  except (ValueError,KeyError,TypeError,IndexError,RuntimeError,requests.RequestException) as exc:
+   errors+=1;print(f"V9 data skip {q}: {type(exc).__name__}")
+ status="DATA_ERROR" if (not universe or (errors and not checked and not skipped and len(s["positions"])<m)) else "OK"
+ finish(status,f"eligible={len(universe)} checked={checked} trend={trend_pass} signals={signals} opened={opened} skipped={skipped} data_errors={errors}")
+
 def main():
  s=load();c=config();u=uni();quotes={x["id"]:x["px"] for x in u}
  manual=str(c.get("manual_close_inst") or "").strip()
  if manual:
   p=next((x for x in s.get("positions",[]) if x.get("inst")==manual),None);px=quotes.get(manual)
   if p is not None and px:
-   close(s,p,px,"MANUEL");c["manual_close_inst"]=None
+   close(s,p,px,"MANUEL");save(s);clear_manual(manual)
   elif p is None:
-   c["manual_close_inst"]=None
+   clear_manual(manual)
  for p in list(s.get("positions",[])):
   px=quotes.get(p["inst"])
   if not px:continue
@@ -114,6 +207,8 @@ def main():
   if a or b:close(s,p,px,"STOP" if a else "HEDEF")
  if not bool(c.get("enabled",False)):save(s);config_status(c,"PAUSED","Worker çalıştı; yeni girişler duraklatılmış.");print("disabled; exits checked");return
  mode=c.get("strategy","NKRAL1")
+ if mode==v9.LABEL:
+  scan_v9(s,c,u,quotes,datetime.now(timezone.utc));return
  if mode not in ("NKRAL1","Mevcut Radar"):raise RuntimeError("Unsupported paper strategy")
  if mode=="Mevcut Radar" and sum(t.get("Strateji")=="Mevcut Radar + Fib + BTC LONG" for t in s.get("trades",[]))>=100:
   save(s);config_status(c,"TEST_COMPLETE","BTC LONG filtreli Radar 100 kapanmış işleme ulaştı; yeni giriş durduruldu.");return
@@ -149,7 +244,7 @@ def main():
     if len(d4)<210:continue
     trend4=signal(d4,sens,period)
     if trend4!=direction:continue
-   c=d.close.astype(float);tr=pd.concat([d.high-d.low,(d.high-c.shift()).abs(),(d.low-c.shift()).abs()],axis=1).max(axis=1);atr=float(tr.ewm(alpha=1/14,adjust=False).mean().iloc[-1]);px=x["px"]
+   cp=d.close.astype(float);tr=pd.concat([d.high-d.low,(d.high-cp.shift()).abs(),(d.low-cp.shift()).abs()],axis=1).max(axis=1);atr=float(tr.ewm(alpha=1/14,adjust=False).mean().iloc[-1]);px=x["px"]
    if not np.isfinite(atr) or atr<=0:continue
    stop=px-direction*1.5*atr;target=px+direction*1.5*rr*atr
    if stop<=0 or target<=0:continue
