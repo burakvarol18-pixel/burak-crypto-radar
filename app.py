@@ -1465,14 +1465,17 @@ def render_v9_data_health(state):
         st.dataframe(frame, use_container_width=True, hide_index=True)
 
 
-def render_v9_signal_analysis(state):
+def render_v9_signal_analysis(state, volume_mode="ALL_ON"):
     st.markdown("#### 🔎 Sinyal Analizi — V9")
     analysis = state.get("v9_signal_analysis")
     if not isinstance(analysis, dict):
         st.info("Henüz sinyal analizi kaydı yok. Yeni worker taraması sonrası görünür.")
         return
-    samples = list(analysis.get("samples", {}).values())
-    latest = analysis.get("latest", {})
+    volume_mode = v9.normalize_volume_mode(volume_mode)
+    st.caption("Hacim modu: " + v9.VOLUME_MODES[volume_mode] + " · Yalnız bu moddaki sonuçlar gösteriliyor.")
+    samples = [r for r in analysis.get("samples", {}).values() if r.get("volume_mode","ALL_ON")==volume_mode]
+    latest = {q:r for q,r in analysis.get("latest", {}).items() if r.get("volume_mode","ALL_ON")==volume_mode}
+    disabled_codes = v9.disabled_volume_checks(volume_mode)
     labels = v9.FILTER_LABELS
     status_labels = {"FILTERED":"Filtrede elendi","DATA_ERROR":"Veri hatası",
                      "WAIT_PRICE":"Giriş fiyatı bekleniyor","RISK_BLOCKED":"Risk/pozisyon engeli",
@@ -1493,7 +1496,7 @@ def render_v9_signal_analysis(state):
         a1.metric("Parite / 4H mum",len(samples))
         a2.metric("Filtrede elenen",sum(r.get("status")=="FILTERED" for r in samples))
         entry_checks=("D_VOL","EMA","D_STRUCT","ATR","SWING","IMPULSE","ANCHOR","FIB","REVERSAL","PULLBACK_VOL","ENTRY_VOL")
-        a3.metric("Giriş sinyali*",sum(all(r.get("checks",{}).get(k) is True for k in entry_checks) for r in samples))
+        a3.metric("Giriş sinyali*",sum(all(r.get("checks",{}).get(k) is True for k in entry_checks if k not in disabled_codes) for r in samples))
         st.caption("Analiz başlangıcı (TR): " + local_time(analysis.get("started_at")) +
                    " · Son güncelleme: " + local_time(analysis.get("completed_at")) +
                    f" · Son {v9.SIGNAL_HISTORY_LIMIT} benzersiz parite/mum ile sınırlı.")
@@ -1506,7 +1509,8 @@ def render_v9_signal_analysis(state):
             reached=passed+failed
             first=sum(r.get("first_blocker")==code for r in samples)
             summary.append({"Filtre":label,"Değerlendirilen":reached,"Geçen":passed,"Elenen":failed,
-                            "Ulaşılmadı":len(samples)-reached,
+                            "Devre dışı":len(samples) if code in disabled_codes else 0,
+                            "Ulaşılmadı":0 if code in disabled_codes else len(samples)-reached,
                             "Elendi (%)":round(100*failed/reached,1) if reached else None,
                             "Birincil engel":first})
         st.dataframe(pd.DataFrame(summary).sort_values(["Birincil engel","Elenen"],ascending=False),
@@ -1559,7 +1563,7 @@ def render_v9_signal_analysis(state):
             "ENTRY_VOL":fmt(vals.get("entry_volume"))+"x",
             "PRICE":fmt(vals.get("price_distance_atr"))+" ATR",
         }
-        st.dataframe(pd.DataFrame([{"Filtre":label,"Sonuç":"Geçti" if checks.get(code) is True else "Kaldı" if checks.get(code) is False else "Ulaşılmadı",
+        st.dataframe(pd.DataFrame([{"Filtre":label,"Sonuç":"Devre dışı" if code in disabled_codes else "Geçti" if checks.get(code) is True else "Kaldı" if checks.get(code) is False else "Ulaşılmadı",
                                     "Ölçüm":details.get(code,"—")} for code,label in labels.items()]),use_container_width=True,hide_index=True)
         if r.get("replay"):
             st.caption("Bu kayıt daha önce değerlendirilmiş mumun sadece analiz amaçlı tekrar kontrolüdür; yeni pozisyon açılmaz.")
@@ -1594,6 +1598,7 @@ with paper_tab:
  scan_count integer not null default 30 check (scan_count between 1 and 60),
  nk_sens double precision not null default 1.0,
  nk_atr integer not null default 10,
+ v9_volume_mode text not null default 'ALL_ON' check (v9_volume_mode in ('ALL_ON','DAILY_OFF','ALL_OFF')),
  last_run_at timestamptz,
  last_status text,
  last_message text,
@@ -1611,7 +1616,7 @@ on conflict (account_id) do nothing;""", language="sql")
                            " · " + str(bot.get("last_message") or ""))
                 if bot.get("strategy") == v9.LABEL:
                     render_v9_data_health(ps)
-                    render_v9_signal_analysis(ps)
+                    render_v9_signal_analysis(ps, bot.get("v9_volume_mode","ALL_ON"))
                 v9_closed, v9_open = v9.cohort_counts(ps)
                 st.markdown("#### V9 bağımsız test")
                 v1,v2,v3 = st.columns(3)
@@ -1629,9 +1634,11 @@ on conflict (account_id) do nothing;""", language="sql")
                 bot_strategy = st.selectbox("🤖 Otomatik bot stratejisi", strategies,
                                            index=strategies.index(selected) if selected in strategies else 0)
                 is_v9 = bot_strategy == v9.LABEL
+                volume_mode = v9.normalize_volume_mode(bot.get("v9_volume_mode","ALL_ON"))
                 if is_v9:
                     rr, mp = v9.REWARD_RATIO, v9.MAX_POSITIONS
-                    st.caption("1D UTC coin EMA50/200 + tepe/dip yapısı ve hacim ≥ 1x · 4H Fib 0,500–0,618 dönüşü · düzeltme hacmi < impuls hacmi · giriş hacmi ≥ 1,5x.")
+                    volume_mode = st.selectbox("V9 hacim filtreleri", list(v9.VOLUME_MODES), index=list(v9.VOLUME_MODES).index(volume_mode), format_func=lambda k:v9.VOLUME_MODES[k])
+                    st.caption("1D UTC coin EMA50/200 + tepe/dip yapısı · 4H Fib 0,500–0,618 dönüşü. Açık hacim koşulları: günlük ≥ 1x, düzeltme < impuls, giriş ≥ 1,5x. Kapalı koşullar ölçülür ancak girişe engel olmaz.")
                     st.caption("Sabit test kuralları: R:R 1:4 · maksimum 15 pozisyon · 100 kapanış · yalnızca OKX tarafından kripto olarak sınıflandırılmış USDT perpetual pariteleri. Stop 1,5 × 4H ATR · sanal 5x · günlük ve açık risk eşiği 15 USDT.")
                 else:
                     rr = st.selectbox("Risk / Ödül", [2,3,4,5], index=[2,3,4,5].index(int(bot["reward_ratio"])),
@@ -1648,7 +1655,7 @@ on conflict (account_id) do nothing;""", language="sql")
                     atrp = c2.number_input("NKRAL ATR periyodu", 1, 100, atrp, 1)
                 if st.button("💾 7/24 ayarlarını kaydet", type="primary", use_container_width=True):
                     paper_bot_config_save({"enabled":enabled,"strategy":bot_strategy,"reward_ratio":rr,
-                                           "max_positions":mp,"scan_count":sc,"nk_sens":sens,"nk_atr":atrp})
+                                           "max_positions":mp,"scan_count":sc,"nk_sens":sens,"nk_atr":atrp,"v9_volume_mode":volume_mode})
                     st.success("Ayarlar Supabase'e kaydedildi; sonraki Render turunda uygulanacak.")
                     st.rerun()
                 try:
