@@ -1465,6 +1465,107 @@ def render_v9_data_health(state):
         st.dataframe(frame, use_container_width=True, hide_index=True)
 
 
+def render_v9_signal_analysis(state):
+    st.markdown("#### 🔎 Sinyal Analizi — V9")
+    analysis = state.get("v9_signal_analysis")
+    if not isinstance(analysis, dict):
+        st.info("Henüz sinyal analizi kaydı yok. Yeni worker taraması sonrası görünür.")
+        return
+    samples = list(analysis.get("samples", {}).values())
+    latest = analysis.get("latest", {})
+    labels = v9.FILTER_LABELS
+    status_labels = {"FILTERED":"Filtrede elendi","DATA_ERROR":"Veri hatası",
+                     "WAIT_PRICE":"Giriş fiyatı bekleniyor","RISK_BLOCKED":"Risk/pozisyon engeli",
+                     "OPENED":"Sanal pozisyon açıldı","SIGNAL_REPLAY":"Sinyal (yalnızca analiz)",
+                     "WINDOW_CHANGED":"Yeni 4H mumu","PAUSED":"Duraklatıldı"}
+    def local_time(value):
+        if not value:
+            return "—"
+        try:
+            return pd.to_datetime(value, utc=True).tz_convert("Europe/Istanbul").strftime("%d.%m %H:%M")
+        except (ValueError,TypeError):
+            return "—"
+    def fmt(value, digits=2):
+        return f"{value:.{digits}f}" if isinstance(value,(int,float)) and np.isfinite(value) else "—"
+
+    if samples:
+        a1,a2,a3 = st.columns(3)
+        a1.metric("Parite / 4H mum",len(samples))
+        a2.metric("Filtrede elenen",sum(r.get("status")=="FILTERED" for r in samples))
+        entry_checks=("D_VOL","EMA","D_STRUCT","ATR","SWING","IMPULSE","ANCHOR","FIB","REVERSAL","PULLBACK_VOL","ENTRY_VOL")
+        a3.metric("Giriş sinyali*",sum(all(r.get("checks",{}).get(k) is True for k in entry_checks) for r in samples))
+        st.caption("Analiz başlangıcı (TR): " + local_time(analysis.get("started_at")) +
+                   " · Son güncelleme: " + local_time(analysis.get("completed_at")) +
+                   f" · Son {v9.SIGNAL_HISTORY_LIMIT} benzersiz parite/mum ile sınırlı.")
+        st.caption("*Giriş sinyali, fiyat/risk engellerini ve daha önce işlenmiş mumların yalnızca analiz amaçlı kontrolünü de kapsar; gerçek veya sanal işlem adedi değildir.")
+        summary=[]
+        for code,label in labels.items():
+            values=[r.get("checks",{}).get(code) for r in samples]
+            passed=sum(v is True for v in values)
+            failed=sum(v is False for v in values)
+            reached=passed+failed
+            first=sum(r.get("first_blocker")==code for r in samples)
+            summary.append({"Filtre":label,"Değerlendirilen":reached,"Geçen":passed,"Elenen":failed,
+                            "Ulaşılmadı":len(samples)-reached,
+                            "Elendi (%)":round(100*failed/reached,1) if reached else None,
+                            "Birincil engel":first})
+        st.dataframe(pd.DataFrame(summary).sort_values(["Birincil engel","Elenen"],ascending=False),
+                     use_container_width=True,hide_index=True)
+        st.caption("Bir parite/mum birden fazla koşulda elenebilir. Yüzdeler yalnızca ilgili filtrenin değerlendirildiği kayıtlar üzerinden hesaplanır; ulaşılmayan filtre hata sayılmaz.")
+    else:
+        st.info("Henüz yeni bir parite/mum değerlendirmesi kaydedilmedi.")
+
+    rows=[]
+    for symbol in analysis.get("universe",list(latest)):
+        r=latest.get(symbol,{})
+        checks=r.get("checks",{})
+        vals=r.get("metrics",{})
+        blocker=r.get("first_blocker")
+        status=r.get("status")
+        rows.append({"Parite":symbol,"Son sonuç":status_labels.get(status,"Kayıt bekleniyor"),
+                     "Yön":"LONG" if vals.get("direction")==1 else "SHORT" if vals.get("direction")==-1 else "—",
+                     "Birincil engel":labels.get(blocker,"—"),
+                     "Tüm kalan filtreler":", ".join(labels.get(k,k) for k,v in checks.items() if v is False) or "—",
+                     "1D hacim x":fmt(vals.get("daily_volume")),
+                     "4H hacim x":fmt(vals.get("entry_volume")),
+                     "Düzeltme / impuls":fmt(vals.get("pullback_volume")),
+                     "Kontrol (TR)":local_time(r.get("checked_at")),
+                     "Sadece analiz":"Evet" if r.get("replay") else "—",
+                     "Not":r.get("reason") or "—"})
+    if not rows:
+        return
+    frame=pd.DataFrame(rows)
+    scope=st.selectbox("Sinyal sonucu filtresi",["Tümü","Filtrede elendi","Veri hatası","Giriş fiyatı bekleniyor","Risk/pozisyon engeli","Sanal pozisyon açıldı","Sinyal (yalnızca analiz)","Kayıt bekleniyor"],key="v9_signal_scope")
+    if scope!="Tümü":
+        frame=frame[frame["Son sonuç"]==scope]
+    if frame.empty:
+        st.info("Bu filtreye uygun kayıt yok.")
+    else:
+        st.dataframe(frame,use_container_width=True,hide_index=True)
+    symbols=[row["Parite"] for row in rows]
+    with st.expander("Parite bazında ayrıntılı filtre kontrolü"):
+        symbol=st.selectbox("İncelenecek parite",symbols,key="v9_signal_pair")
+        r=latest.get(symbol,{})
+        checks,vals=r.get("checks",{}),r.get("metrics",{})
+        details={
+            "D_VOL":fmt(vals.get("daily_volume"))+"x",
+            "EMA":f"Fiyat {fmt(vals.get('daily_close'),6)} · EMA50 {fmt(vals.get('ema50'),6)} · EMA200 {fmt(vals.get('ema200'),6)}",
+            "D_STRUCT":f"EMA yönü {vals.get('ema_direction','—')} · yapı yönü {vals.get('structure_direction','—')}",
+            "ATR":fmt(vals.get("atr"),6),
+            "SWING":f"Swing yaşı {vals.get('swing_age_bars','—')} mum · impuls {vals.get('impulse_bars','—')} mum",
+            "IMPULSE":fmt(vals.get("impulse_atr"))+" ATR",
+            "FIB":f"{fmt(vals.get('fib_low'),8)} – {fmt(vals.get('fib_high'),8)} · mum uç fiyatı {fmt(vals.get('signal_extreme'),8)}",
+            "PULLBACK_VOL":fmt(vals.get("pullback_volume"))+"x",
+            "ENTRY_VOL":fmt(vals.get("entry_volume"))+"x",
+            "PRICE":fmt(vals.get("price_distance_atr"))+" ATR",
+        }
+        st.dataframe(pd.DataFrame([{"Filtre":label,"Sonuç":"Geçti" if checks.get(code) is True else "Kaldı" if checks.get(code) is False else "Ulaşılmadı",
+                                    "Ölçüm":details.get(code,"—")} for code,label in labels.items()]),use_container_width=True,hide_index=True)
+        if r.get("replay"):
+            st.caption("Bu kayıt daha önce değerlendirilmiş mumun sadece analiz amaçlı tekrar kontrolüdür; yeni pozisyon açılmaz.")
+        st.caption("Mum başlangıcı (TR): "+local_time(r.get("bar"))+" · Son kontrol: "+local_time(r.get("checked_at")))
+
+
 with paper_tab:
     st.subheader("🧪 Paper Trading V9 — 7/24 Render Worker")
     st.caption("Render worker 5 dakikada bir bağımsız çalışır; bilgisayarın ve Streamlit kapalı olsa da Supabase'deki sanal hesabı yönetir. Gerçek OKX emri göndermez.")
@@ -1510,6 +1611,7 @@ on conflict (account_id) do nothing;""", language="sql")
                            " · " + str(bot.get("last_message") or ""))
                 if bot.get("strategy") == v9.LABEL:
                     render_v9_data_health(ps)
+                    render_v9_signal_analysis(ps)
                 v9_closed, v9_open = v9.cohort_counts(ps)
                 st.markdown("#### V9 bağımsız test")
                 v1,v2,v3 = st.columns(3)
