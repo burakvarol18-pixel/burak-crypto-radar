@@ -76,6 +76,63 @@ class Rules(unittest.TestCase):
         d.loc[d.index[-1],"low"]=99
         self.assertIsNone(v9.entry_signal(d,1))
 
+    def test_volume_modes_preserve_nonvolume_rules(self):
+        d=daily(self.now)
+        d.loc[d.index[-1],"qv"]=50.
+        for direction,frame in ((1,d),(-1,mirror(d))):
+            for mode in ("DAILY_OFF","ALL_OFF"):
+                actual,_,diag=v9.daily_direction_diagnosed(frame,mode)
+                self.assertEqual(actual,direction)
+                self.assertEqual(diag["disabled_checks"],{"D_VOL":False})
+                self.assertNotIn("D_VOL",diag["checks"])
+            self.assertEqual(v9.daily_direction(frame,"unknown")[0],0)
+        d=fib(self.now)
+        d.loc[d.index[-4:-2],"qv"]=500.
+        d.loc[d.index[-1],"qv"]=10.
+        for direction,frame in ((1,d),(-1,mirror(d))):
+            self.assertIsNone(v9.entry_signal(frame,direction,"DAILY_OFF"))
+            result,diag=v9.entry_signal_diagnosed(frame,direction,"ALL_OFF")
+            self.assertIsNotNone(result)
+            self.assertEqual(diag["disabled_checks"],{"PULLBACK_VOL":False,"ENTRY_VOL":False})
+        d.loc[d.index[-1],"open"]=107.
+        self.assertIsNone(v9.entry_signal(d,1,"ALL_OFF"))
+        self.assertTrue(v9.closed_bars(d.assign(qv=0),"4h",self.now).empty)
+
+    def test_relaxed_mode_rescan_and_no_duplicate_closed_trade(self):
+        os.environ.setdefault("SUPABASE_URL","https://example.invalid")
+        os.environ.setdefault("SUPABASE_SECRET_KEY","offline-test")
+        import worker
+        c={"enabled":True,"strategy":v9.LABEL,"scan_count":60,"max_positions":15,"reward_ratio":4}
+        q="BTC-USDT-SWAP"
+        state={"cash":1786.06,"trades":[{"Strateji":"old"}]*240,"positions":[],"seen":[]}
+        universe=[{"id":q,"px":106,"vol":1000,"category":"1"}]
+        d=daily(self.now)
+        d.loc[d.index[-1],"qv"]=50.
+        d4=fib(self.now)
+        d4.loc[d4.index[-4:-2],"qv"]=500.
+        d4.loc[d4.index[-1],"qv"]=10.
+        with patch.object(worker,"candles",side_effect=lambda q,bar:d if bar=="1Dutc" else d4), \
+             patch.object(worker,"okx",return_value=[{"last":"106"}]),patch.object(worker,"save"), \
+             patch.object(worker,"config_status"),patch.object(worker,"config",return_value=c):
+            worker.scan_v9(state,c,universe,{},self.now)
+            self.assertEqual(len(state["positions"]),0)
+            c["v9_volume_mode"]="ALL_OFF"
+            worker.scan_v9(state,c,universe,{},self.now)
+            self.assertEqual(len(state["positions"]),1)
+            self.assertEqual(state["positions"][0]["v9_evidence"]["V9 Hacim Modu"],"ALL_OFF")
+            record=state["v9_signal_analysis"]["latest"][q]
+            self.assertEqual(record["status"],"OPENED")
+            self.assertEqual(record["volume_mode"],"ALL_OFF")
+            self.assertEqual(len(record["disabled_checks"]),3)
+            self.assertEqual(len(state["v9_signal_analysis"]["samples"]),2)
+            worker.close(state,state["positions"][0],106,"MANUEL")
+            self.assertEqual(len(state["trades"]),241)
+            c["v9_volume_mode"]="DAILY_OFF"
+            worker.scan_v9(state,c,universe,{},self.now)
+            self.assertEqual(len(state["positions"]),0)
+            self.assertEqual(len(state["trades"]),241)
+            self.assertEqual(state["v9_data_health"]["pairs"][q]["scan_status"],"SKIPPED")
+
     def test_completed_only_and_freshness(self):
         d=fib(self.now)
         extra=d.iloc[[-1]].copy()
