@@ -144,31 +144,33 @@ def health_exception(pair,stage,exc):
  health_record(pair,stage,False,code,reason)
 
 def signal_record(analysis,q,key,status,diagnostic,reason="",replay=False):
- # Same parite + closed 4H bar = one sample, even on retries every 5 minutes.
+ # Same mode + parite + closed 4H bar = one sample, even on retries every 5 minutes.
+ mode=v9.normalize_volume_mode(key.split("|",1)[0].partition("@")[2] or "ALL_ON")
+ disabled=dict(diagnostic.get("disabled_checks",{}))
  checks=dict(diagnostic.get("checks",{}))
  blocker=diagnostic.get("first_blocker","")
  record={"status":status,"bar":key.split("|",2)[-1],"checked_at":health_stamp(),
-  "checks":checks,"metrics":dict(diagnostic.get("metrics",{})),
+  "checks":checks,"disabled_checks":disabled,"volume_mode":mode,"metrics":dict(diagnostic.get("metrics",{})),
   "first_blocker":blocker,"reason":reason,"scan_status":"CHECKED","replay":replay}
  analysis["latest"][q]=record
  # Compact history permits per-filter analytics without storing full candles.
- analysis["samples"][key]={"status":status,"checks":checks,"first_blocker":blocker,"replay":replay}
+ analysis["samples"][key]={"status":status,"checks":checks,"disabled_checks":disabled,"volume_mode":mode,"first_blocker":blocker,"replay":replay}
 
-def replay_signal_diagnostics(analysis,q,key,now):
+def replay_signal_diagnostics(analysis,q,key,now,volume_mode="ALL_ON"):
  # Previously processed bar: backfill only the diagnostic record, never enter or alter seen.
  diag={"checks":{},"metrics":{},"first_blocker":""};probe={};stage="1Dutc"
  try:
   d=health_candles(probe,q,"1Dutc","1D",now,210)
   if len(d)<210:
    signal_record(analysis,q,key,"DATA_ERROR",diag,probe.get("last_reason",""),replay=True);return
-  direction,_,diag=v9.daily_direction_diagnosed(d);diag["metrics"]["direction"]=direction
+  direction,_,diag=v9.daily_direction_diagnosed(d,volume_mode);diag["metrics"]["direction"]=direction
   if not direction:
    signal_record(analysis,q,key,"FILTERED",diag,replay=True);return
   stage="4H";d4=health_candles(probe,q,"4H","4h",now,40)
   if len(d4)<40:
    signal_record(analysis,q,key,"DATA_ERROR",diag,probe.get("last_reason",""),replay=True);return
-  result,entry=v9.entry_signal_diagnosed(d4,direction)
-  diag["checks"].update(entry["checks"]);diag["metrics"].update(entry["metrics"]);diag["first_blocker"]=entry["first_blocker"]
+  result,entry=v9.entry_signal_diagnosed(d4,direction,volume_mode)
+  diag["checks"].update(entry["checks"]);diag["disabled_checks"].update(entry["disabled_checks"]);diag["metrics"].update(entry["metrics"]);diag["first_blocker"]=entry["first_blocker"]
   signal_record(analysis,q,key,"SIGNAL_REPLAY" if result else "FILTERED",diag,
    "Daha önce işlenmiş mum; yalnızca analiz, yeni pozisyon yok.",replay=True)
  except (ValueError,KeyError,TypeError,IndexError,RuntimeError,requests.RequestException) as exc:
@@ -176,7 +178,8 @@ def replay_signal_diagnostics(analysis,q,key,now):
   signal_record(analysis,q,key,"DATA_ERROR",diag,probe.get("last_reason",""),replay=True)
 
 def scan_v9(s,c,u,quotes,now):
- # Strategy parameters fixed to keep the 100-trade experiment comparable.
+ # Volume mode is the only optional V9 signal rule. Other test parameters stay fixed.
+ volume_mode=v9.normalize_volume_mode(c.get("v9_volume_mode","ALL_ON"))
  n=max(1,min(60,int(c.get("scan_count",60))))
  m=min(v9.MAX_POSITIONS,max(1,int(c.get("max_positions",v9.MAX_POSITIONS))))
  rr=v9.REWARD_RATIO
@@ -200,7 +203,7 @@ def scan_v9(s,c,u,quotes,now):
    analysis["samples"]=dict(sorted(analysis["samples"].items(),key=lambda item:(item[0].split("|",2)[-1],item[0]))[-v9.SIGNAL_HISTORY_LIMIT:])
    s["v9_signal_analysis"]=analysis
   save(s)
-  msg=f"{v9.LABEL} | max_positions={m} closed={closed}/100 active={active} | "+msg
+  msg=f"{v9.LABEL} | volume_mode={volume_mode} max_positions={m} closed={closed}/100 active={active} | "+msg
   config_status(c,status,msg);print(status+" "+msg)
  if closed>=v9.TARGET_CLOSED:
   finish("TEST_COMPLETE","100 kapanış tamamlandı; yeni giriş yok.");return
@@ -221,7 +224,7 @@ def scan_v9(s,c,u,quotes,now):
  health={"version":1,"started_at":health_stamp(),"universe":[x["id"] for x in universe],"pairs":pairs}
  old_analysis=s.get("v9_signal_analysis",{})
  old_latest=old_analysis.get("latest",{})
- analysis={"version":1,"started_at":old_analysis.get("started_at") or health_stamp(),
+ analysis={"version":2,"volume_mode":volume_mode,"started_at":old_analysis.get("started_at") or health_stamp(),
   "latest":{q:{**old_latest.get(q,{}),"scan_status":"NOT_CHECKED"} for q in pairs},
   "samples":dict(old_analysis.get("samples",{})),"universe":[x["id"] for x in universe]}
  opened=checked=trend_pass=signals=errors=skipped=0
@@ -230,12 +233,14 @@ def scan_v9(s,c,u,quotes,now):
  expected=str(pd.Timestamp(now).floor("4h")-pd.Timedelta(hours=4))
  for x in universe:
   if not v9.may_open(s) or len(s["positions"])>=m or s["cash"]<10:break
-  q=x["id"];key=f"V9|{q}|{expected}";pair=pairs[q]
-  if key in seen or any(p["inst"]==q for p in s["positions"]):
-   pair.update({"scan_status":"SKIPPED","scan_note":"Aynı 4H mumunda daha önce değerlendirildi." if key in seen else "Açık pozisyon mevcut."})
+  q=x["id"];key=f"V9{'@'+volume_mode if volume_mode!='ALL_ON' else ''}|{q}|{expected}";pair=pairs[q]
+  already_closed=any(t.get("Strateji")==v9.LABEL and t.get("Parite")==q and t.get("V9 Sinyal mumu UTC")==expected for t in s["trades"])
+  has_position=any(p["inst"]==q for p in s["positions"])
+  if key in seen or has_position or already_closed:
+   pair.update({"scan_status":"SKIPPED","scan_note":"Aynı 4H mumunda daha önce değerlendirildi." if key in seen else "Açık pozisyon mevcut." if has_position else "Bu mumda pozisyon açılıp kapatılmış."})
    analysis["latest"][q]["scan_status"]="SKIPPED"
    # One diagnostic-only recheck when upgrading, not a second trade attempt.
-   if key in seen and key not in analysis["samples"] and not any(p["inst"]==q for p in s["positions"]):
+   if key in seen and key not in analysis["samples"] and not has_position and not already_closed:
     replay_queue.append((q,key))
    skipped+=1;continue
   pair.update({"scan_status":"CHECKED","scan_note":"Bu turda veri kontrolü yapıldı."})
@@ -244,7 +249,7 @@ def scan_v9(s,c,u,quotes,now):
    d=health_candles(pair,q,"1Dutc","1D",now,210)
    if len(d)<210:
     signal_record(analysis,q,key,"DATA_ERROR",diag,pair.get("last_reason",""));errors+=1;continue
-   direction,daily_volume,diag=v9.daily_direction_diagnosed(d);checked+=1
+   direction,daily_volume,diag=v9.daily_direction_diagnosed(d,volume_mode);checked+=1
    diag["metrics"]["direction"]=direction
    if not direction:
     signal_record(analysis,q,key,"FILTERED",diag)
@@ -254,8 +259,8 @@ def scan_v9(s,c,u,quotes,now):
    d4=health_candles(pair,q,"4H","4h",now,40)
    if len(d4)<40:
     signal_record(analysis,q,key,"DATA_ERROR",diag,pair.get("last_reason",""));errors+=1;continue
-   result,entry_diag=v9.entry_signal_diagnosed(d4,direction)
-   diag["checks"].update(entry_diag["checks"]);diag["metrics"].update(entry_diag["metrics"])
+   result,entry_diag=v9.entry_signal_diagnosed(d4,direction,volume_mode)
+   diag["checks"].update(entry_diag["checks"]);diag["disabled_checks"].update(entry_diag["disabled_checks"]);diag["metrics"].update(entry_diag["metrics"])
    diag["first_blocker"]=entry_diag["first_blocker"]
    if not result:
     signal_record(analysis,q,key,"FILTERED",diag)
@@ -299,12 +304,12 @@ def scan_v9(s,c,u,quotes,now):
    # If user paused/changed the strategy during a long scan, stop adding positions.
    stage="config"
    latest=config()
-   if not latest.get("enabled") or latest.get("strategy")!=v9.LABEL:
+   if not latest.get("enabled") or latest.get("strategy")!=v9.LABEL or v9.normalize_volume_mode(latest.get("v9_volume_mode","ALL_ON"))!=volume_mode:
     signal_record(analysis,q,key,"PAUSED",diag,"Ayar değişti veya bot duraklatıldı.");break
    evidence={"V9 Günlük hacim x":round(daily_volume,4),"V9 4H hacim x":round(result["entry_volume_ratio"],4),
     "V9 Düzeltme/impuls hacim":round(result["correction_volume_ratio"],4),"V9 Fib alt":result["zone_low"],
     "V9 Fib üst":result["zone_high"],"V9 Swing başlangıcı":result["anchor_start"],"V9 Swing bitişi":result["anchor_end"],
-    "V9 Sinyal mumu UTC":result["bar"]}
+    "V9 Sinyal mumu UTC":result["bar"],"V9 Hacim Modu":volume_mode}
    s["cash"]-=margin+fee
    s["positions"].append({"inst":q,"strategy":v9.LABEL,"risk_guard":"V9-paper-stop-15USDT","direction":direction,
     "entry":px,"stop":stop,"target":target,"reward_ratio":rr,"notional":notional,"margin":margin,"entry_fee":fee,
@@ -318,7 +323,7 @@ def scan_v9(s,c,u,quotes,now):
  # Backfill after normal entry decisions, so diagnostics cannot delay those entries.
  for q,key in replay_queue:
   if pd.Timestamp.now(tz="UTC").floor("4h") != pd.Timestamp(now).floor("4h"):break
-  replay_signal_diagnostics(analysis,q,key,now)
+  replay_signal_diagnostics(analysis,q,key,now,volume_mode)
  status="DATA_ERROR" if (not universe or (errors and not checked and not skipped and len(s["positions"])<m)) else "OK"
  finish(status,f"eligible={len(universe)} checked={checked} trend={trend_pass} signals={signals} opened={opened} skipped={skipped} data_errors={errors}")
 
