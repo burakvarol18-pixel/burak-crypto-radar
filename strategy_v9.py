@@ -69,43 +69,87 @@ def pivots(d, col, high, width=2):
     return out
 
 
-def daily_direction(d):
+# Stable identifiers used by the diagnostic dashboard; they do not alter rules.
+FILTER_LABELS = {
+    "D_VOL":"Günlük hacim ≥ 1x",
+    "EMA":"EMA50/EMA200 ve fiyat yönü",
+    "D_STRUCT":"Günlük tepe/dip yapısı + yön uyumu",
+    "ATR":"4H ATR geçerliliği",
+    "SWING":"4H teyitli swing ve yaş aralığı",
+    "IMPULSE":"İmpuls büyüklüğü ≥ 2 ATR",
+    "ANCHOR":"İmpuls seviyeleri korunuyor",
+    "FIB":"4H Fibonacci 0,500–0,618 teması",
+    "REVERSAL":"4H dönüş mumu teyidi",
+    "PULLBACK_VOL":"Düzeltme hacmi < impuls hacmi",
+    "ENTRY_VOL":"4H giriş hacmi ≥ 1,5x",
+    "PRICE":"Giriş fiyatı sapması ≤ 0,25 ATR",
+    "RISK":"Pozisyon/stop/marjin uygunluğu",
+}
+SIGNAL_HISTORY_LIMIT = 1500
+
+
+def _finite(value):
+    x = float(value)
+    return x if math.isfinite(x) else None
+
+
+def daily_direction_diagnosed(d):
+    """Original daily decision, with independent diagnostics from the same bars."""
+    diag = {"checks": {}, "metrics": {}, "first_blocker": ""}
+    checks, metrics = diag["checks"], diag["metrics"]
     if len(d) < 210:
-        return 0, 0.0
+        return 0, 0.0, diag
     close = d.close
     e50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
     e200 = close.ewm(span=200, adjust=False).mean().iloc[-1]
     vol = float(d.qv.iloc[-1] / d.qv.iloc[-21:-1].mean())
-    if not math.isfinite(vol) or vol < 1:
-        return 0, vol
+    checks["D_VOL"] = bool(math.isfinite(vol) and vol >= 1)
+    ema_direction = 1 if close.iloc[-1] > e50 > e200 else -1 if close.iloc[-1] < e50 < e200 else 0
+    checks["EMA"] = bool(ema_direction)
+    metrics.update({"daily_volume":_finite(vol), "ema50":_finite(e50), "ema200":_finite(e200),
+                    "daily_close":_finite(close.iloc[-1]), "ema_direction":ema_direction})
     recent = d.tail(90).reset_index(drop=True)
     hi = pivots(recent, "high", True)
     lo = pivots(recent, "low", False)
-    if min(len(hi), len(lo)) < 2:
-        return 0, vol
-    hh = recent.high.iloc[hi[-1]] > recent.high.iloc[hi[-2]]
-    hl = recent.low.iloc[lo[-1]] > recent.low.iloc[lo[-2]]
-    lh = recent.high.iloc[hi[-1]] < recent.high.iloc[hi[-2]]
-    ll = recent.low.iloc[lo[-1]] < recent.low.iloc[lo[-2]]
-    if close.iloc[-1] > e50 > e200 and hh and hl:
-        return 1, vol
-    if close.iloc[-1] < e50 < e200 and lh and ll:
-        return -1, vol
-    return 0, vol
+    structure_direction = 0
+    if min(len(hi), len(lo)) >= 2:
+        hh = recent.high.iloc[hi[-1]] > recent.high.iloc[hi[-2]]
+        hl = recent.low.iloc[lo[-1]] > recent.low.iloc[lo[-2]]
+        lh = recent.high.iloc[hi[-1]] < recent.high.iloc[hi[-2]]
+        ll = recent.low.iloc[lo[-1]] < recent.low.iloc[lo[-2]]
+        structure_direction = 1 if hh and hl else -1 if lh and ll else 0
+    metrics.update({"structure_direction":structure_direction,"pivot_highs":len(hi),"pivot_lows":len(lo)})
+    checks["D_STRUCT"] = bool(structure_direction and (not ema_direction or structure_direction == ema_direction))
+    # Same original outcome; the additional checks when volume fails are observational.
+    order = ("D_VOL","EMA","D_STRUCT")
+    diag["first_blocker"] = next((k for k in order if not checks[k]), "")
+    direction = ema_direction if not diag["first_blocker"] else 0
+    return direction, vol, diag
 
 
-def entry_signal(d, direction):
-    """Return a signal only after the retracement candle closes.
-    Anchor pivots use data *before* the entry candle, with 2-bar confirmation.
-    """
+def daily_direction(d):
+    direction, volume, _ = daily_direction_diagnosed(d)
+    return direction, volume
+
+
+def entry_signal_diagnosed(d, direction):
+    """Original entry decision with explicit pass/fail results and measured values."""
+    diag = {"checks": {}, "metrics": {}, "first_blocker": ""}
+    checks, metrics = diag["checks"], diag["metrics"]
+    def reject(check):
+        checks[check] = False
+        diag["first_blocker"] = check
+        return None, diag
     if direction not in (-1, 1) or len(d) < 40:
-        return None
+        return None, diag
     d = d.tail(100).reset_index(drop=True)
     previous = d.close.shift()
     tr = pd.concat([d.high-d.low, (d.high-previous).abs(), (d.low-previous).abs()], axis=1).max(axis=1)
     atr = float(tr.ewm(alpha=1/14, adjust=False).mean().iloc[-1])
+    metrics["atr"] = _finite(atr)
     if not math.isfinite(atr) or atr <= 0:
-        return None
+        return reject("ATR")
+    checks["ATR"] = True
     history = d.iloc[:-1]
     if direction == 1:
         ends = pivots(history, "high", True)
@@ -114,46 +158,65 @@ def entry_signal(d, direction):
         ends = pivots(history, "low", False)
         starts = pivots(history, "high", True)
     if not ends:
-        return None
+        return reject("SWING")
     b = ends[-1]
     eligible = [i for i in starts if i < b]
+    metrics["swing_age_bars"] = len(d)-1-b
     if not eligible or not 3 <= len(d)-1-b <= 20:
-        return None
+        return reject("SWING")
     a = eligible[-1]
+    metrics["impulse_bars"] = b-a
     if b-a < 2 or b-a > 50:
-        return None
+        return reject("SWING")
+    checks["SWING"] = True
     origin = float(d.low.iloc[a] if direction == 1 else d.high.iloc[a])
     end = float(d.high.iloc[b] if direction == 1 else d.low.iloc[b])
     span = direction * (end-origin)
+    metrics["impulse_atr"] = _finite(span/atr)
     if span < 2*atr:
-        return None
+        return reject("IMPULSE")
+    checks["IMPULSE"] = True
     zone_low, zone_high = sorted((end-direction*.5*span, end-direction*.618*span))
     correction = d.iloc[b+1:-1]
     last = d.iloc[-1]
-    # No new extreme or invalidation of impulse origin after anchor.
+    metrics.update({"fib_low":_finite(zone_low),"fib_high":_finite(zone_high),
+                    "signal_close":_finite(last.close),
+                    "signal_extreme":_finite(last.low if direction==1 else last.high)})
     after = d.iloc[b+1:]
     if direction == 1:
-        if after.high.max() > end or after.low.min() <= origin:
-            return None
+        anchor_valid = not (after.high.max() > end or after.low.min() <= origin)
         reversal = last.close > last.open and last.close > d.close.iloc[-2] and last.close >= (last.high+last.low)/2
         touch = zone_low <= last.low <= zone_high and last.close >= zone_low
     else:
-        if after.low.min() < end or after.high.max() >= origin:
-            return None
+        anchor_valid = not (after.low.min() < end or after.high.max() >= origin)
         reversal = last.close < last.open and last.close < d.close.iloc[-2] and last.close <= (last.high+last.low)/2
         touch = zone_low <= last.high <= zone_high and last.close <= zone_high
-    # Volume contraction during pullback vs impulse; latest candle not in either baseline.
+    checks["ANCHOR"] = bool(anchor_valid)
+    # Still compute independent checks for diagnostics when the anchor is invalid.
+    checks["REVERSAL"] = bool(reversal)
+    checks["FIB"] = bool(touch)
     impulse_vol = float(d.qv.iloc[a:b+1].mean())
     correction_vol = float(correction.qv.mean())
     base_vol = float(d.qv.iloc[-21:-1].mean())
     ratio = float(last.qv / base_vol)
-    if not reversal or not touch or not (0 < correction_vol < impulse_vol) or ratio < ENTRY_VOLUME:
-        return None
+    checks["PULLBACK_VOL"] = bool(0 < correction_vol < impulse_vol)
+    # Original rejection is ratio < 1.5; validated volume inputs are positive/finite.
+    checks["ENTRY_VOL"] = bool(not ratio < ENTRY_VOLUME)
+    metrics["entry_volume"] = _finite(ratio)
+    metrics["pullback_volume"] = _finite(correction_vol/impulse_vol) if impulse_vol else None
+    order = ("ANCHOR","REVERSAL","FIB","PULLBACK_VOL","ENTRY_VOL")
+    diag["first_blocker"] = next((k for k in order if not checks[k]), "")
+    if diag["first_blocker"]:
+        return None, diag
     return {"direction": direction, "atr": atr, "signal_close": float(last.close),
             "zone_low": zone_low, "zone_high": zone_high, "entry_volume_ratio": ratio,
             "correction_volume_ratio": correction_vol/impulse_vol,
             "anchor_start": str(d.date.iloc[a]), "anchor_end": str(d.date.iloc[b]),
-            "bar": str(last.date)}
+            "bar": str(last.date)}, diag
+
+
+def entry_signal(d, direction):
+    return entry_signal_diagnosed(d, direction)[0]
 
 
 def cohort_counts(state):
