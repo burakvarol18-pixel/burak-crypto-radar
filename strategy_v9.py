@@ -8,6 +8,22 @@ TARGET_CLOSED = 100
 MAX_POSITIONS = 15
 REWARD_RATIO = 4
 ENTRY_VOLUME = 1.5
+VOLUME_MODES = {
+    "ALL_ON": "Tüm hacim filtreleri açık",
+    "DAILY_OFF": "Günlük hacim kapalı; 4H hacim açık",
+    "ALL_OFF": "Tüm hacim filtreleri kapalı",
+}
+def normalize_volume_mode(mode):
+    return mode if mode in VOLUME_MODES else "ALL_ON"
+
+def disabled_volume_checks(mode):
+    mode = normalize_volume_mode(mode)
+    return {"D_VOL","PULLBACK_VOL","ENTRY_VOL"} if mode == "ALL_OFF" else {"D_VOL"} if mode == "DAILY_OFF" else set()
+
+def bypass_volume_checks(diag, mode):
+    # Preserve observed measurements, but disabled rules cannot block a signal.
+    diag["disabled_checks"] = {k: diag["checks"].pop(k) for k in disabled_volume_checks(mode) if k in diag["checks"]}
+
 # OKX instruments metadata classifies the base asset; unknown categories fail closed.
 # https://www.okx.com/docs-v5/en/ (GET /api/v5/public/instruments, instCategory)
 def is_crypto_swap(inst, category):
@@ -93,9 +109,9 @@ def _finite(value):
     return x if math.isfinite(x) else None
 
 
-def daily_direction_diagnosed(d):
+def daily_direction_diagnosed(d, volume_mode="ALL_ON"):
     """Original daily decision, with independent diagnostics from the same bars."""
-    diag = {"checks": {}, "metrics": {}, "first_blocker": ""}
+    diag = {"checks": {}, "disabled_checks": {}, "metrics": {}, "first_blocker": ""}
     checks, metrics = diag["checks"], diag["metrics"]
     if len(d) < 210:
         return 0, 0.0, diag
@@ -122,19 +138,20 @@ def daily_direction_diagnosed(d):
     checks["D_STRUCT"] = bool(structure_direction and (not ema_direction or structure_direction == ema_direction))
     # Same original outcome; the additional checks when volume fails are observational.
     order = ("D_VOL","EMA","D_STRUCT")
-    diag["first_blocker"] = next((k for k in order if not checks[k]), "")
+    bypass_volume_checks(diag, volume_mode)
+    diag["first_blocker"] = next((k for k in order if k in checks and not checks[k]), "")
     direction = ema_direction if not diag["first_blocker"] else 0
     return direction, vol, diag
 
 
-def daily_direction(d):
-    direction, volume, _ = daily_direction_diagnosed(d)
+def daily_direction(d, volume_mode="ALL_ON"):
+    direction, volume, _ = daily_direction_diagnosed(d, volume_mode)
     return direction, volume
 
 
-def entry_signal_diagnosed(d, direction):
+def entry_signal_diagnosed(d, direction, volume_mode="ALL_ON"):
     """Original entry decision with explicit pass/fail results and measured values."""
-    diag = {"checks": {}, "metrics": {}, "first_blocker": ""}
+    diag = {"checks": {}, "disabled_checks": {}, "metrics": {}, "first_blocker": ""}
     checks, metrics = diag["checks"], diag["metrics"]
     def reject(check):
         checks[check] = False
@@ -205,7 +222,8 @@ def entry_signal_diagnosed(d, direction):
     metrics["entry_volume"] = _finite(ratio)
     metrics["pullback_volume"] = _finite(correction_vol/impulse_vol) if impulse_vol else None
     order = ("ANCHOR","REVERSAL","FIB","PULLBACK_VOL","ENTRY_VOL")
-    diag["first_blocker"] = next((k for k in order if not checks[k]), "")
+    bypass_volume_checks(diag, volume_mode)
+    diag["first_blocker"] = next((k for k in order if k in checks and not checks[k]), "")
     if diag["first_blocker"]:
         return None, diag
     return {"direction": direction, "atr": atr, "signal_close": float(last.close),
@@ -215,8 +233,8 @@ def entry_signal_diagnosed(d, direction):
             "bar": str(last.date)}, diag
 
 
-def entry_signal(d, direction):
-    return entry_signal_diagnosed(d, direction)[0]
+def entry_signal(d, direction, volume_mode="ALL_ON"):
+    return entry_signal_diagnosed(d, direction, volume_mode)[0]
 
 
 def cohort_counts(state):
