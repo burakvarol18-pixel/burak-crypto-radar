@@ -86,6 +86,65 @@ class Rules(unittest.TestCase):
         self.assertTrue(v9.closed_bars(d.iloc[:-1],"4h",self.now).empty)
         self.assertTrue(v9.closed_bars(d.drop(d.index[4]),"4h",self.now).empty)
 
+    def test_signal_diagnostics_independent_failures(self):
+        d=daily(self.now)
+        direction,_,diag=v9.daily_direction_diagnosed(d)
+        self.assertEqual(direction,1)
+        self.assertTrue(all(diag["checks"].values()))
+        d.loc[d.index[-1],"qv"]=50.
+        direction,_,diag=v9.daily_direction_diagnosed(d)
+        self.assertEqual(direction,0)
+        self.assertEqual(diag["first_blocker"],"D_VOL")
+        self.assertFalse(diag["checks"]["D_VOL"])
+        self.assertTrue(diag["checks"]["EMA"])
+        self.assertTrue(diag["checks"]["D_STRUCT"])
+        d=fib(self.now)
+        d.loc[d.index[-1],"qv"]=50.
+        d.loc[d.index[-1],"open"]=107.
+        result,diag=v9.entry_signal_diagnosed(d,1)
+        self.assertIsNone(result)
+        self.assertFalse(diag["checks"]["ENTRY_VOL"])
+        self.assertFalse(diag["checks"]["REVERSAL"])
+        self.assertTrue(diag["checks"]["FIB"])
+        self.assertEqual(diag["first_blocker"],"REVERSAL")
+        for direction,frame in ((1,fib(self.now)),(-1,mirror(fib(self.now)))):
+            result,diag=v9.entry_signal_diagnosed(frame,direction)
+            self.assertIsNotNone(result)
+            self.assertTrue(all(diag["checks"].values()))
+            self.assertEqual(diag["first_blocker"],"")
+
+    def test_signal_replay_does_not_open_or_duplicate(self):
+        if "requests" not in sys.modules:
+            try:
+                import requests
+            except ImportError:
+                sys.modules["requests"]=types.SimpleNamespace(RequestException=RuntimeError)
+        os.environ.setdefault("SUPABASE_URL","https://example.invalid")
+        os.environ.setdefault("SUPABASE_SECRET_KEY","offline-test")
+        import worker
+        q="BTC-USDT-SWAP"
+        key=f"V9|{q}|{pd.Timestamp(self.now).floor('4h')-pd.Timedelta(hours=4)}"
+        cfg={"enabled":True,"strategy":v9.LABEL,"max_positions":15,"scan_count":60}
+        state={"cash":1786.06,"trades":[{"Strateji":"old"}]*240,"positions":[],"seen":[key]}
+        universe=[{"id":q,"px":106,"vol":1000,"category":"1"}]
+        with patch.object(worker,"candles",side_effect=lambda q,bar:daily(self.now) if bar=="1Dutc" else fib(self.now)) as candles, \
+             patch.object(worker,"okx") as okx,patch.object(worker,"save"),patch.object(worker,"config_status"),patch.object(worker,"config") as config:
+            worker.scan_v9(state,cfg,universe,{},self.now)
+            record=state["v9_signal_analysis"]["latest"][q]
+            self.assertEqual(record["status"],"SIGNAL_REPLAY")
+            self.assertTrue(record["replay"])
+            self.assertEqual(state["cash"],1786.06)
+            self.assertEqual(state["positions"],[])
+            self.assertEqual(state["seen"],[key])
+            self.assertEqual(len(state["trades"]),240)
+            self.assertEqual(len(state["v9_signal_analysis"]["samples"]),1)
+            self.assertEqual(candles.call_count,2)
+            worker.scan_v9(state,cfg,universe,{},self.now)
+            self.assertEqual(len(state["v9_signal_analysis"]["samples"]),1)
+            self.assertEqual(candles.call_count,2)
+            okx.assert_not_called()
+            config.assert_not_called()
+
     def test_data_health_rejection_codes_and_same_policy(self):
         d=daily(self.now)
         valid,info=v9.closed_bars_diagnosed(d,"1D",self.now)
@@ -188,6 +247,10 @@ class Rules(unittest.TestCase):
         self.assertEqual(row["last_result"],"OK")
         self.assertIsNotNone(row["last_success_at"])
         self.assertEqual(row["last_reason"],"")
+        analysis=s["v9_signal_analysis"]
+        self.assertEqual(len(analysis["samples"]),1)
+        self.assertEqual(analysis["latest"]["BTC-USDT-SWAP"]["status"],"FILTERED")
+        self.assertFalse(analysis["latest"]["BTC-USDT-SWAP"]["checks"]["D_VOL"])
         self.assertEqual(s["cash"],original)
         self.assertEqual(len(s["positions"]),0)
 
